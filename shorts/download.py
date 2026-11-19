@@ -44,8 +44,12 @@ def download_video(source: str, cache_root: Path) -> tuple[Path, dict | None]:
     # First get info without downloading to check cache
     logger.info("Fetching video info...")
     info_cmd = [
-        "yt-dlp", "--no-download", "--print-json",
-        "--no-warnings", source,
+        "yt-dlp",
+        "--extractor-args", "youtube:player_client=android,web",
+        "--no-download",
+        "--print-json",
+        "--no-warnings",
+        source,
     ]
     result = subprocess.run(info_cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -72,15 +76,16 @@ def download_video(source: str, cache_root: Path) -> tuple[Path, dict | None]:
     logger.info(f"Downloading video '{info.get('title', video_id)}'...")
     dl_cmd = [
         "yt-dlp",
-        "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+        "--extractor-args", "youtube:player_client=android,web",
+        "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
         "--merge-output-format", "mp4",
         "-o", str(video_dir / "video.%(ext)s"),
         "--no-warnings",
         source,
     ]
-    result = subprocess.run(dl_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        sys.exit(f"yt-dlp download failed: {result.stderr.strip()}")
+    proc = subprocess.run(dl_cmd)
+    if proc.returncode != 0:
+        sys.exit("yt-dlp download failed. Try checking your internet connection or URL.")
 
     downloaded = list(video_dir.glob("video.*"))
     if not downloaded:
@@ -144,6 +149,7 @@ def extract_live_chat(info: dict | None, cache_root: Path, source: str) -> Path 
     logger.info("Downloading live chat replay...")
     chat_cmd = [
         "yt-dlp",
+        "--extractor-args", "youtube:player_client=android,web",
         "--skip-download",
         "--write-subs",
         "--sub-langs", "live_chat",
