@@ -1,0 +1,88 @@
+# Default configuration for shorts clip detection engine
+# All weights are relative — if a signal is missing, remaining weights are renormalised.
+
+signals:
+  heatmap:
+    weight: 0.25          # YouTube "Most Replayed" heatmap (often missing)
+    enabled: true
+
+  chat_rate:
+    weight: 0.20          # Live-chat message-rate spikes (often missing)
+    enabled: true
+
+  audio:
+    weight: 0.25          # Loudness jumps, peaks, silence-then-burst
+    enabled: true
+    # Rolling baseline window in seconds for detecting jumps
+    baseline_window: 10.0
+    # Minimum silence gap before a burst to trigger silence-burst signal
+    silence_gap: 1.5
+
+  transcript:
+    weight: 0.15          # Exclamations, hype words, speech-rate bursts, laughter
+    enabled: true
+    # Words/phrases that boost a segment's score
+    hype_words:
+      - "oh my god"
+      - "holy"
+      - "insane"
+      - "clutch"
+      - "let's go"
+      - "no way"
+      - "what"
+      - "wow"
+      - "dude"
+      - "bro"
+      - "crazy"
+      - "pog"
+      - "gg"
+      - "nice"
+      - "sick"
+      - "unbelievable"
+      - "are you kidding"
+      - "oh no"
+      - "run"
+      - "kill"
+      - "win"
+      - "dead"
+      - "triple"
+      - "headshot"
+    exclamation_boost: 1.5
+    speech_rate_window: 5.0  # seconds
+
+  visual:
+    weight: 0.15          # Motion + scene-change bursts
+    enabled: true
+    # Scene-change detection threshold (0-1, lower = more sensitive)
+    scene_threshold: 27.0
+    hud_check: false      # Spider-Man 2 HUD minimap check (off by default)
+
+# LLM re-ranking (optional)
+llm_rerank:
+  enabled: true           # Set false or remove GROQ_API_KEY to skip
+  top_k: 25               # Send this many candidates to LLM
+  max_retries: 1          # JSON parse retries before fallback
+
+# Clip cutting rules
+cutting:
+  min_duration: 15        # hard minimum (seconds)
+  max_duration: 59        # hard maximum (seconds)
+  target_min: 20          # preferred minimum
+  target_max: 45          # preferred maximum
+  setup_before_peak: [5, 12]   # seconds of setup before the peak [min, max]
+  tail_after_payoff: [1, 2]    # seconds after the payoff moment
+  min_separation: 45      # minimum seconds between clip peaks (no overlap)
+  hook_window: 2.0        # first N seconds must have action/speech
+  dead_air_threshold: 0.02     # RMS below this is "dead air"
+
+# Peak picking
+picking:
+  edge_ignore: 15         # ignore first/last N seconds (menus, loading)
+  min_score: 0.3          # minimum normalised score to consider
+  top_n: 10               # default number of clips to output
+
+# Output
+output:
+  dir: "out"
+  clips_dir: "clips"
+  preview_frames: 6       # number of frames in preview strip
