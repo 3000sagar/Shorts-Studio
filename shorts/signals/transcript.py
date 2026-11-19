@@ -65,8 +65,23 @@ def transcribe(
         )
         logger.info(f"Detected language: {info.language} (prob={info.language_probability:.2f})")
     except Exception as e:
-        logger.warning(f"Transcription failed: {e}")
-        return []
+        logger.warning(f"Direct file transcription failed ({e}), trying ffmpeg PCM fallback...")
+        try:
+            from .audio import _extract_pcm
+            pcm = _extract_pcm(video_path)
+            if len(pcm) > 0:
+                segments, info = model.transcribe(
+                    pcm,
+                    beam_size=5,
+                    word_timestamps=True,
+                    vad_filter=True,
+                )
+                logger.info(f"Detected language (PCM): {info.language} (prob={info.language_probability:.2f})")
+            else:
+                return []
+        except Exception as e2:
+            logger.warning(f"Transcription failed: {e2}")
+            return []
 
     words: list[dict[str, Any]] = []
     for segment in segments:

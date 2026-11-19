@@ -66,8 +66,8 @@ def download_video(source: str, cache_root: Path) -> tuple[Path, dict | None]:
     info_path = video_dir / "info.json"
     info_path.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
 
-    # Check for existing video file
-    existing = list(video_dir.glob("video.*"))
+    # Check for existing completed video file (ignore .part, .ytdl, etc.)
+    existing = [p for p in video_dir.glob("video.*") if not p.name.endswith((".part", ".ytdl", ".temp"))]
     if existing:
         logger.info(f"Using cached download: {existing[0]}")
         return existing[0], info
@@ -87,7 +87,7 @@ def download_video(source: str, cache_root: Path) -> tuple[Path, dict | None]:
     if proc.returncode != 0:
         sys.exit("yt-dlp download failed. Try checking your internet connection or URL.")
 
-    downloaded = list(video_dir.glob("video.*"))
+    downloaded = [p for p in video_dir.glob("video.*") if not p.name.endswith((".part", ".ytdl", ".temp"))]
     if not downloaded:
         sys.exit("yt-dlp produced no output file.")
     logger.info(f"Downloaded: {downloaded[0]}")
