@@ -1,0 +1,30 @@
+# Environment variables and secrets
+.env
+*.env
+*.env.*
+*.token
+*token*
+token*.json
+tokens/
+
+# Virtual Environment
+venv/
+.venv/
+env/
+
+# Cache and temporary directories
+cache/
+.cache/
+clips/
+out/
+temp/
+tmp/
+
+# Python / Pytest cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
