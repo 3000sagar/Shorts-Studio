@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from ..utils import STEP, percentile_norm, smooth, cache_dir, file_hash, load_cached, save_cache
+from ..control import wait_if_paused
 
 logger = logging.getLogger("shorts")
 
@@ -23,6 +24,8 @@ def transcribe(
     whisper_model: str,
     whisper_device: str,
     project_root: Path,
+    duration: float | None = None,
+    control_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """
     Transcribe video using faster-whisper, return list of word dicts:
@@ -47,14 +50,32 @@ def transcribe(
         logger.warning("faster-whisper not installed — transcript signal unavailable")
         return []
 
-    device = whisper_device if whisper_device != "auto" else "cpu"
-    compute_type = "int8" if device == "cpu" else "float16"
+    auto_device = not whisper_device or whisper_device.lower() == "auto"
+    device = whisper_device.lower() if whisper_device else "cpu"
+    if auto_device:
+        try:
+            import ctranslate2
+            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except (ImportError, RuntimeError):
+            device = "cpu"
+    compute_type = "float16" if device == "cuda" else "int8"
+    logger.info("Loading Whisper on %s (%s)", device, compute_type)
 
     try:
         model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
     except Exception as e:
-        logger.warning(f"Failed to load Whisper model: {e}")
-        return []
+        if auto_device and device == "cuda":
+            logger.warning("Could not start Whisper on CUDA (%s); falling back to CPU int8", e)
+            try:
+                device, compute_type = "cpu", "int8"
+                model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
+                logger.info("Loading Whisper on %s (%s)", device, compute_type)
+            except Exception as cpu_error:
+                logger.warning("Failed to load Whisper model on CPU: %s", cpu_error)
+                return []
+        else:
+            logger.warning(f"Failed to load Whisper model: {e}")
+            return []
 
     try:
         segments, info = model.transcribe(
@@ -84,7 +105,14 @@ def transcribe(
             return []
 
     words: list[dict[str, Any]] = []
+    last_progress = 0.0
+    last_pause_check = 0.0
     for segment in segments:
+        position = float(getattr(segment, "end", 0.0) or 0.0)
+        if control_file is not None and position >= last_pause_check + 10.0:
+            wait_if_paused(control_file, f"speech transcription at {position:.0f} seconds")
+            last_pause_check = position
+
         if segment.words:
             for w in segment.words:
                 words.append({
@@ -93,6 +121,17 @@ def transcribe(
                     "end": round(w.end, 3),
                     "probability": round(w.probability, 3),
                 })
+
+        if position >= last_progress + 60.0:
+            if duration and duration > 0:
+                percent = min(100.0, position / duration * 100.0)
+                logger.info(
+                    "Transcription progress: %.0f/%.0fs (%.1f%%)",
+                    position, duration, percent,
+                )
+            else:
+                logger.info("Transcription progress: %.0f seconds processed", position)
+            last_progress = position
 
     logger.info(f"Transcribed {len(words)} words")
     save_cache(cache_path, words)

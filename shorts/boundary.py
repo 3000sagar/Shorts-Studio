@@ -14,6 +14,7 @@ import numpy as np
 from .utils import STEP
 
 logger = logging.getLogger("shorts")
+_SENTENCE_END_MARKS = (".", "!", "?", "।", "॥", "…")
 
 
 def find_silence_gaps(
@@ -145,6 +146,32 @@ def snap_start(
     return best
 
 
+def sentence_context_start(
+    target_start: float,
+    words: list[dict[str, Any]],
+    max_shift: float = 5.0,
+    pause_threshold: float = 0.65,
+) -> float:
+    """Move a cut back to the nearby start of a thought when possible."""
+    if not words:
+        return target_start
+    ordered = sorted(words, key=lambda word: float(word.get("start", 0.0)))
+    starts: list[float] = []
+    if ordered and float(ordered[0]["start"]) <= 0.02:
+        # Only treat the transcript's first token as a true start when it is
+        # also the beginning of the source. Padded render transcripts may
+        # begin mid-thought and must not pull the clip to that edge.
+        starts.append(float(ordered[0]["start"]))
+    for index, word in enumerate(ordered[:-1]):
+        next_word = ordered[index + 1]
+        text = str(word.get("word", word.get("text", ""))).rstrip('"”’)]}')
+        gap = float(next_word["start"]) - float(word["end"])
+        if text.endswith(_SENTENCE_END_MARKS) or gap >= pause_threshold:
+            starts.append(float(next_word["start"]))
+    eligible = [start for start in starts if start <= target_start and target_start - start <= max_shift]
+    return max(eligible) if eligible else target_start
+
+
 def snap_end(
     target_end: float,
     words: list[dict[str, Any]],
@@ -179,6 +206,55 @@ def snap_end(
 
     # Add a small pad after the last word (0.3s)
     return best + 0.3
+
+
+def snap_end_to_context(
+    target_end: float,
+    words: list[dict[str, Any]],
+    silence_gaps: list[tuple[float, float]],
+    min_end: float,
+    max_end: float,
+    lookahead: float = 8.0,
+    pause_threshold: float = 0.65,
+    pad: float = 0.3,
+) -> tuple[float, str]:
+    """Prefer a complete spoken thought, then a natural pause, then a word edge."""
+    if not words:
+        boundary = snap_end(target_end, words, silence_gaps)
+        return min(max_end, max(min_end, boundary)), "audio boundary"
+
+    ordered = sorted(words, key=lambda word: float(word.get("start", 0.0)))
+    sentence_ends: list[float] = []
+    pause_ends: list[float] = []
+    for index, word in enumerate(ordered):
+        word_end = float(word["end"])
+        text = str(word.get("word", word.get("text", ""))).rstrip('"”’)]}')
+        if text.endswith(_SENTENCE_END_MARKS):
+            sentence_ends.append(word_end)
+        if index + 1 < len(ordered):
+            gap = float(ordered[index + 1]["start"]) - word_end
+            if gap >= pause_threshold:
+                pause_ends.append(word_end)
+
+    search_end = min(max_end, target_end + lookahead)
+    sentence = next((time for time in sentence_ends if min_end <= time <= search_end), None)
+    if sentence is not None:
+        return min(max_end, sentence + pad), "complete sentence"
+
+    # A short conversational pause is a better cut than an arbitrary word
+    # when the ASR did not mark sentence punctuation.
+    pause_limit = min(search_end, target_end + min(lookahead, 4.0))
+    pause = next((time for time in pause_ends if min_end <= time <= pause_limit), None)
+    if pause is not None:
+        return min(max_end, pause + pad), "natural pause"
+
+    # If the spoken thought runs too long, finish at the last whole word before
+    # the duration cap while keeping the payoff inside the clip.
+    safe_words = [word for word in ordered
+                  if min_end <= float(word["end"]) <= max_end - pad]
+    if safe_words:
+        return min(max_end, float(safe_words[-1]["end"]) + pad), "word boundary"
+    return min(max_end, max(min_end, target_end)), "duration limit"
 
 
 def _snap_to_gap_edge(

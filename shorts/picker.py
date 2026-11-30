@@ -16,7 +16,10 @@ import numpy as np
 
 from .utils import STEP, fmt_time, percentile_norm, smooth, probe_duration
 from .config import get_signal_weights
-from .boundary import snap_start, snap_end, find_silence_gaps, check_hook
+from .boundary import (
+    snap_start, snap_end, snap_end_to_context, sentence_context_start,
+    find_silence_gaps, check_hook,
+)
 
 logger = logging.getLogger("shorts")
 
@@ -114,6 +117,8 @@ def build_candidates(
     target_max = float(cutting_cfg.get("target_max", 45))
     setup_range = cutting_cfg.get("setup_before_peak", [5, 12])
     tail_range = cutting_cfg.get("tail_after_payoff", [1, 2])
+    end_lookahead = float(cutting_cfg.get("sentence_end_lookahead", 8.0))
+    start_context = float(cutting_cfg.get("sentence_start_lookback", 5.0))
     hook_window = float(cutting_cfg.get("hook_window", 2.0))
     dead_air_thresh = float(cutting_cfg.get("dead_air_threshold", 0.02))
     top_n = int(picking_cfg.get("top_n", 10))
@@ -155,7 +160,13 @@ def build_candidates(
 
         # Snap to word boundaries
         snapped_start = snap_start(raw_start, words, silence_gaps, max_shift=3.0)
-        snapped_end = snap_end(raw_end, words, silence_gaps, max_shift=3.0)
+        snapped_start = sentence_context_start(snapped_start, words, max_shift=start_context)
+        max_end = min(duration, snapped_start + max_dur)
+        min_end = min(max_end, max(snapped_start + min_dur, pk_time + tail_min, raw_end - 0.35))
+        snapped_end, ending_reason = snap_end_to_context(
+            raw_end, words, silence_gaps, min_end=min_end, max_end=max_end,
+            lookahead=end_lookahead,
+        )
 
         # Enforce duration constraints
         clip_dur = snapped_end - snapped_start
@@ -169,10 +180,16 @@ def build_candidates(
         if clip_dur > max_dur:
             # Centre on peak within max_dur
             snapped_start = max(0, pk_time - max_dur * 0.5)
-            snapped_end = min(duration, snapped_start + max_dur)
-            # Re-snap
             snapped_start = snap_start(snapped_start, words, silence_gaps, max_shift=2.0)
-            snapped_end = snap_end(snapped_end, words, silence_gaps, max_shift=2.0)
+            snapped_start = sentence_context_start(snapped_start, words, max_shift=start_context)
+            max_end = min(duration, snapped_start + max_dur)
+            min_end = min(max_end, max(snapped_start + min_dur, pk_time + tail_min,
+                                       min(raw_end, max_end) - 0.35))
+            # Re-select an ending that fits the duration cap.
+            snapped_end, ending_reason = snap_end_to_context(
+                min(raw_end, max_end), words, silence_gaps, min_end=min_end,
+                max_end=max_end, lookahead=end_lookahead,
+            )
             clip_dur = snapped_end - snapped_start
 
         # Final clamp
@@ -181,8 +198,10 @@ def build_candidates(
             # Hard clamp
             if clip_dur < min_dur:
                 snapped_end = snapped_start + min_dur
+                ending_reason = "minimum duration"
             elif clip_dur > max_dur:
                 snapped_end = snapped_start + max_dur
+                ending_reason = "duration limit"
             clip_dur = snapped_end - snapped_start
 
         # Check for overlaps with existing candidates
@@ -231,7 +250,11 @@ def build_candidates(
             "total_score": round(float(pk_score), 4),
             "signal_scores": signal_scores,
             "has_hook": has_hook,
+            "ending_reason": ending_reason,
             "transcript_snippet": snippet[:300] if snippet else "(no speech)",
+            # Keep the original ASR word timings so the renderer can caption
+            # speech at the real times instead of spreading text evenly.
+            "words": snippet_words,
             "reason": _build_reason(signal_scores, has_hook),
         })
 
@@ -299,9 +322,12 @@ def generate_preview_strip(
     cmd.extend(["-filter_complex", filter_str, "-frames:v", "1", str(output_path)])
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+        )
         if result.returncode != 0:
-            logger.warning(f"Preview strip generation failed: {result.stderr[:200]}")
+            error = next((line.strip() for line in result.stderr.splitlines() if line.strip()), "unknown ffmpeg error")
+            logger.warning(f"Preview strip generation failed: {error[:500]}")
             return False
         return True
     except subprocess.TimeoutExpired:

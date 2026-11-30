@@ -6,7 +6,7 @@
 *token*
 token*.json
 tokens/
-
+client_secret.json
 # Virtual Environment
 venv/
 .venv/

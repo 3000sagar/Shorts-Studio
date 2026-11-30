@@ -99,10 +99,12 @@ def load_words(path: str, ms: bool, start: float, dur: float):
         e = float(e) * k - start
         if e <= 0 or s >= dur:
             continue
-        out.append(dict(raw=str(t).strip(), s=max(s, 0.0), e=min(e, dur)))
-    if not out:
-        die("no words fall inside the selected --start/--dur range "
-            "(are the timings in milliseconds? add --words-ms)")
+        s = max(s, 0.0)
+        e = min(e, dur)
+        if e <= s:
+            e = min(dur, s + 0.08)
+        if e > s:
+            out.append(dict(raw=str(t).strip(), s=s, e=e))
     return out
 
 
@@ -128,7 +130,7 @@ def transcribe(src: str, start: float, dur: float, model_name: str, lang, work: 
 
 def clean(t: str) -> str:
     t = t.strip().strip('"“”()[]').upper().replace("{", "(").replace("}", ")")
-    return t.rstrip(".,;:")          # keep ? and !
+    return t.rstrip(".,;:।॥")       # keep ? and !
 
 
 def make_phrases(words, max_words: int, max_chars: int, gap: float):
@@ -137,7 +139,7 @@ def make_phrases(words, max_words: int, max_chars: int, gap: float):
         txt = clean(w["raw"])
         if not txt:
             continue
-        w = dict(w, text=txt, eos=w["raw"].rstrip('"”)').endswith((".", "!", "?")))
+        w = dict(w, text=txt, eos=w["raw"].rstrip('"”)').endswith((".", "!", "?", "।", "॥")))
         if cur:
             chars = len(" ".join(x["text"] for x in cur)) + 1 + len(txt)
             if (len(cur) >= max_words or w["s"] - cur[-1]["e"] > gap

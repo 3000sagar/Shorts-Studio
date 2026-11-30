@@ -71,6 +71,8 @@ cutting:
   target_max: 45          # preferred maximum
   setup_before_peak: [5, 12]   # seconds of setup before the peak [min, max]
   tail_after_payoff: [1, 2]    # seconds after the payoff moment
+  sentence_start_lookback: 5  # extend to the nearby start of a thought when possible
+  sentence_end_lookahead: 8   # allow the payoff to finish its sentence before cutting
   min_separation: 45      # minimum seconds between clip peaks (no overlap)
   hook_window: 2.0        # first N seconds must have action/speech
   dead_air_threshold: 0.02     # RMS below this is "dead air"
