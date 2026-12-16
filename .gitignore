@@ -2,11 +2,16 @@
 .env
 *.env
 *.env.*
+!.env.example
 *.token
-*token*
-token*.json
+*token*.json
 tokens/
-client_secret.json
+client_secret*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
 # Virtual Environment
 venv/
 .venv/
@@ -17,6 +22,9 @@ cache/
 .cache/
 clips/
 out/
+cuda-runtime/
+cuda-libs/
+runtime/cuda12/
 temp/
 tmp/
 

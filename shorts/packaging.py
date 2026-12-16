@@ -7,28 +7,19 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 from .utils import probe_duration
+from .metadata_quality import title_from_transcript
 
 
 def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip(" \t\r\n\"'“”")
 
 
-def _title_from_transcript(text: str, source_title: str) -> str:
-    text = _clean(text.replace("(no speech)", ""))
-    if text:
-        # Prefer a complete, short spoken phrase; avoid clipping mid-word.
-        parts = re.split(r"(?<=[.!?])\s+", text)
-        phrase = next((p for p in parts if 12 <= len(p) <= 62), "")
-        if not phrase:
-            phrase = text[:59].rsplit(" ", 1)[0]
-        phrase = phrase.rstrip(".!?")
-        return phrase[:68]
-    game = _clean(source_title)
-    game = re.sub(r"\s*[-|].*$", "", game)
-    return f"The clutch moment in {game}"[:68] if game else "The clutch moment"
+def _title_from_transcript(text: str, source_title: str = "") -> str:
+    # Never reuse the full source title as if it described this selected moment.
+    return title_from_transcript(text)
 
 
-def _thumbnail_phrase(title: str, transcript: str) -> str:
+def _thumbnail_phrase(title: str, transcript: str, category: str = "gaming") -> str:
     """Make a compact overlay phrase from source words, not a second title."""
     stop = {"the", "a", "an", "and", "or", "but", "to", "of", "in", "on", "with",
             "is", "it", "this", "that", "i", "you", "we", "they", "he", "she", "my",
@@ -41,23 +32,45 @@ def _thumbnail_phrase(title: str, transcript: str) -> str:
         distinct = [word for word in source_words if word.casefold() not in stop]
     if not distinct:
         distinct = [word for word in re.findall(r"[\w']+", title) if word.casefold() not in stop]
-    return " ".join(distinct[:3]).upper() or "GAMEPLAY"
+    return " ".join(distinct[:3]).upper()
 
 
-def build_packaging(candidate: dict, source_title: str) -> dict:
+def build_packaging(candidate: dict, source_title: str, category: str | None = None) -> dict:
     transcript = str(candidate.get("transcript_snippet", ""))
-    title = _title_from_transcript(transcript, source_title)
-    thumbnail_text = _thumbnail_phrase(title, transcript)
-    tags = ["gaming", "gameplay", "gaming shorts", "shorts"]
+    category = category or candidate.get("content_category", "gaming")
+    title = _title_from_transcript(transcript)
+    thumbnail_text = _thumbnail_phrase(title, transcript, category) if title else ""
+    category_terms = {
+        "gaming": ["gaming", "gameplay", "gaming shorts"],
+        "reaction": ["reaction", "commentary", "reaction shorts"],
+        "standup": ["stand-up comedy", "comedy", "comedy shorts"],
+        "podcast": ["podcast", "interview", "podcast clips"],
+        "talking_head": ["storytime", "commentary", "shorts"],
+        "tutorial": ["tutorial", "how to", "shorts"],
+        "sports": ["sports", "highlights", "sports shorts"],
+        "vlog": ["vlog", "travel", "shorts"],
+        "animation_other": ["animation", "short film", "shorts"],
+        "unknown": ["shorts"],
+    }
+    tags = category_terms.get(category, ["shorts"]) + ["shorts"]
     for word in re.findall(r"[\w']{4,}", title.lower()):
         if word not in tags and word not in {"this", "that", "with", "from", "have", "your", "just"}:
             tags.append(word)
         if len(tags) >= 10:
             break
-    caption = f"{title} #Shorts #Gaming"
-    desc = f"{title}\n\n#Shorts #Gaming"
-    return {"title": title, "thumbnail_text": thumbnail_text, "caption": caption, "description": desc,
-            "tags": tags, "thumbnail_index": 1, "privacy_status": "public"}
+    hashtag = {"gaming": "#Gaming", "standup": "#Comedy", "podcast": "#Podcast",
+               "sports": "#Sports", "tutorial": "#HowTo", "reaction": "#Reaction"}.get(category, "")
+    caption = " ".join(part for part in (title, "#Shorts", hashtag) if part) if title else ""
+    desc = "\n\n".join(part for part in (title, " ".join(part for part in ("#Shorts", hashtag) if part)) if part) if title else ""
+    package = {"title": title, "thumbnail_text": thumbnail_text, "caption": caption,
+               "description": desc, "tags": tags, "thumbnail_index": 1,
+               "privacy_status": "public"}
+    if not title:
+        package["tags"] = []
+        package["generation_note"] = (
+            "No usable speech was detected. Add a specific title and review the source moment before upload."
+        )
+    return package
 
 
 def _font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:

@@ -18,10 +18,45 @@ from .utils import STEP, fmt_time, percentile_norm, smooth, probe_duration
 from .config import get_signal_weights
 from .boundary import (
     snap_start, snap_end, snap_end_to_context, sentence_context_start,
-    find_silence_gaps, check_hook,
+    find_silence_gaps, detect_hook_evidence,
 )
+from .hooks import select_hook_segment
 
 logger = logging.getLogger("shorts")
+
+_CATEGORY_SIGNAL_WEIGHTS = {
+    "reaction": {"transcript": 0.40, "audio": 0.35, "visual": 0.20, "chat_rate": 0.05},
+    "standup": {"transcript": 0.50, "audio": 0.30, "visual": 0.15, "chat_rate": 0.05},
+    "podcast": {"transcript": 0.45, "audio": 0.35, "visual": 0.15, "chat_rate": 0.05},
+    "talking_head": {"transcript": 0.50, "audio": 0.30, "visual": 0.15, "chat_rate": 0.05},
+    "tutorial": {"transcript": 0.50, "audio": 0.30, "visual": 0.15, "chat_rate": 0.05},
+    "sports": {"visual": 0.45, "audio": 0.35, "transcript": 0.15, "chat_rate": 0.05},
+    "vlog": {"visual": 0.35, "audio": 0.30, "transcript": 0.25, "chat_rate": 0.10},
+    "animation_other": {"visual": 0.40, "audio": 0.30, "transcript": 0.25, "chat_rate": 0.05},
+}
+
+
+def apply_category_signal_weights(candidates: list[dict], category: str) -> list[dict]:
+    """Blend a modest category-specific signal score into generic moment ranking."""
+    weights = _CATEGORY_SIGNAL_WEIGHTS.get(category)
+    if not weights:
+        return candidates
+    for candidate in candidates:
+        scores = candidate.get("signal_scores") or {}
+        active = {key: weight for key, weight in weights.items() if key in scores}
+        weight_sum = sum(active.values())
+        if weight_sum <= 0:
+            continue
+        category_score = sum(float(scores[key]) * weight for key, weight in active.items()) / weight_sum
+        candidate["category_score"] = round(category_score, 4)
+        candidate["category_score_note"] = f"Category-aware signal mix for {category}"
+        candidate["total_score"] = round(
+            0.75 * float(candidate.get("total_score", 0)) + 0.25 * category_score, 4,
+        )
+    candidates.sort(key=lambda item: item.get("total_score", 0), reverse=True)
+    for rank, candidate in enumerate(candidates, 1):
+        candidate["rank"] = rank
+    return candidates
 
 
 def combine_signals(
@@ -121,6 +156,8 @@ def build_candidates(
     start_context = float(cutting_cfg.get("sentence_start_lookback", 5.0))
     hook_window = float(cutting_cfg.get("hook_window", 2.0))
     dead_air_thresh = float(cutting_cfg.get("dead_air_threshold", 0.02))
+    visual_hook_threshold = float(cutting_cfg.get("visual_hook_threshold", 0.70))
+    hook_teaser_duration = float(cutting_cfg.get("hook_teaser_duration", 2.5))
     top_n = int(picking_cfg.get("top_n", 10))
 
     setup_min, setup_max = float(setup_range[0]), float(setup_range[1])
@@ -213,8 +250,13 @@ def build_candidates(
         if overlaps:
             continue
 
-        # Check hook (first 2 seconds)
-        has_hook = check_hook(snapped_start, words, audio_rms, hook_window, dead_air_thresh)
+        # Check speech, audio, and visual motion in the opening hook window.
+        visual_signal = signals.get("visual")
+        hook_evidence = detect_hook_evidence(
+            snapped_start, words, audio_rms, hook_window, dead_air_thresh,
+            visual_signal, visual_hook_threshold,
+        )
+        has_hook = hook_evidence is not None
 
         # If no hook, try shifting start to find speech/action
         if not has_hook and words:
@@ -225,6 +267,7 @@ def build_candidates(
                 if pk_time - new_start >= setup_min and snapped_end - new_start >= min_dur:
                     snapped_start = new_start
                     has_hook = True
+                    hook_evidence = "speech"
 
         # Get transcript snippet
         snippet_words = [
@@ -232,6 +275,10 @@ def build_candidates(
             if w["start"] >= snapped_start and w["end"] <= snapped_end
         ]
         snippet = " ".join(w["word"] for w in snippet_words[:60])
+        hook_segment = select_hook_segment(
+            snapped_start, snapped_end, score, snippet_words,
+            duration=hook_teaser_duration,
+        )
 
         # Per-signal scores
         bin_start = max(0, int(snapped_start / STEP))
@@ -240,6 +287,15 @@ def build_candidates(
         for name, sig in signals.items():
             if bin_start < len(sig) and bin_end <= len(sig):
                 signal_scores[name] = round(float(sig[bin_start:bin_end].mean()), 4)
+
+        opening_visual_score = 0.0
+        if visual_signal is not None:
+            visual_start_bin = max(0, int(snapped_start / STEP))
+            visual_end_bin = min(len(visual_signal), int((snapped_start + hook_window) / STEP))
+            if visual_start_bin < visual_end_bin:
+                opening_visual_score = round(float(np.max(
+                    visual_signal[visual_start_bin:visual_end_bin]
+                )), 4)
 
         clip_dur = round(snapped_end - snapped_start, 2)
         candidates.append({
@@ -250,12 +306,15 @@ def build_candidates(
             "total_score": round(float(pk_score), 4),
             "signal_scores": signal_scores,
             "has_hook": has_hook,
+            "hook_evidence": hook_evidence or "none",
+            "opening_visual_score": opening_visual_score,
+            "hook_segment": hook_segment,
             "ending_reason": ending_reason,
             "transcript_snippet": snippet[:300] if snippet else "(no speech)",
             # Keep the original ASR word timings so the renderer can caption
             # speech at the real times instead of spreading text evenly.
             "words": snippet_words,
-            "reason": _build_reason(signal_scores, has_hook),
+            "reason": _build_reason(signal_scores, has_hook, hook_evidence),
         })
 
         if len(candidates) >= top_n * 2:
@@ -270,7 +329,8 @@ def build_candidates(
     return candidates
 
 
-def _build_reason(signal_scores: dict[str, float], has_hook: bool) -> str:
+def _build_reason(signal_scores: dict[str, float], has_hook: bool,
+                  hook_evidence: str | None = None) -> str:
     """Generate a human-readable reason from signal scores."""
     parts = []
     for name, val in sorted(signal_scores.items(), key=lambda x: x[1], reverse=True):
@@ -280,7 +340,7 @@ def _build_reason(signal_scores: dict[str, float], has_hook: bool) -> str:
             parts.append(f"moderate {name} ({val:.2f})")
 
     if has_hook:
-        parts.append("strong hook")
+        parts.append(f"opening {hook_evidence or 'activity'} detected")
     else:
         parts.append("weak hook - may need review")
 

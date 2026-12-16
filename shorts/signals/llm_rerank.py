@@ -38,17 +38,18 @@ _RERANK_SCHEMA = {
 }
 
 
-def _build_prompt(candidates: list[dict]) -> str:
+def _build_prompt(candidates: list[dict], category: str = "gaming") -> str:
     """Build the prompt text with candidate data."""
     lines = [
-        "You are an expert gaming content editor. Below are candidate moments "
-        "from a streamer VOD, each with signal scores and a transcript snippet.",
+        f"You are an expert {category} short-form editor. Below are candidate moments "
+        "from a source video, each with signal scores and a transcript snippet.",
         "",
         "Rate each candidate 0-10 for how likely it would make a compelling, "
         "viral short-form clip. Consider:",
         "- Does it have a clear hook in the first 2 seconds?",
-        "- Is there a payoff moment (a kill, a reaction, a fail, something unexpected)?",
-        "- Would a viewer who doesn't know the game still find it entertaining?",
+        "- Is there a clear payoff appropriate to this category (joke, reaction, reveal, result, or unexpected event)?",
+        "- Can a viewer understand the moment without knowing the full source?",
+        "- Use opening visual motion as supporting evidence only; do not treat motion alone as proof of an interesting hook.",
         "- Avoid repetitive/generic moments.",
         "",
         "Candidates:",
@@ -58,6 +59,8 @@ def _build_prompt(candidates: list[dict]) -> str:
             f"\n--- Candidate {c['id']} ---\n"
             f"Time: {c.get('timestamp', '?')}\n"
             f"Duration: {c.get('length', '?')}s\n"
+            f"Opening hook evidence: {c.get('hook_evidence', 'unknown')}\n"
+            f"Opening visual activity score: {c.get('opening_visual_score', 'unknown')}\n"
             f"Signal scores: {json.dumps(c.get('signal_scores', {}))}\n"
             f"Transcript: {c.get('transcript_snippet', '(no speech)')}\n"
         )
@@ -74,12 +77,13 @@ def _try_rerank(
     model: str,
     candidates: list[dict],
     max_retries: int,
+    category: str = "gaming",
 ) -> list[dict] | None:
     """
     Attempt LLM re-ranking via Groq SDK or plain requests.
     Returns list of {id, score, hook_line, reason} or None on failure.
     """
-    prompt = _build_prompt(candidates)
+    prompt = _build_prompt(candidates, category)
 
     # Try Groq SDK first
     try:
@@ -324,6 +328,7 @@ def rerank_candidates(
     api_key: str | None,
     model: str | None,
     cfg: dict,
+    category: str = "gaming",
 ) -> list[dict]:
     """
     Re-rank candidates using Groq LLM. Returns candidates with updated
@@ -350,7 +355,7 @@ def rerank_candidates(
     for i, c in enumerate(to_rank):
         c["id"] = i
 
-    results = _try_rerank(api_key, model, to_rank, max_retries)
+    results = _try_rerank(api_key, model, to_rank, max_retries, category)
 
     if results is None:
         logger.warning("LLM re-ranking failed — falling back to signal-only ranking")

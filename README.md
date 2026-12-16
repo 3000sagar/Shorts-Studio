@@ -1,86 +1,72 @@
 # Shorts Studio
 
-Shorts Studio turns gameplay recordings and YouTube VODs into vertical, captioned YouTube Shorts. It analyzes a source video for promising moments, lets you review and select clips, renders only the clips you choose, and prepares editable upload metadata.
+Shorts Studio is a local dashboard for finding moments in long videos and turning the moments you choose into vertical Shorts. It supports gaming, comedy, reactions, interviews, tutorials, sports, vlogs, and other formats.
 
-## What it does
+The app analyzes a source, suggests moments, helps you plan the hook and ending, renders a captioned 1080 × 1920 video, and prepares editable upload copy. You review and select the clips. It does not upload anything until you click **Upload to YouTube**.
 
-- Accepts a YouTube video URL or a local video file.
-- Looks for replay heatmap and live-chat signals when the YouTube source provides them.
-- Analyzes audio, speech, and visual activity, then combines available signals to rank moments.
-- Optionally re-ranks candidates with Groq AI.
-- Shows candidate scores, explanations, and preview frames in a local dashboard.
-- Renders selected clips as 1080 × 1920 vertical videos with word-timed captions.
-- Builds three thumbnail options and editable English title, thumbnail phrase, caption, description, and tags. Without Groq, it creates basic transcript-based suggestions; with Groq, it generates and refreshes fields individually.
-- Can connect to one YouTube channel through Google OAuth and upload clips with a per-video Public, Private, or Unlisted choice.
-- Saves job state, caches, rendered clips, thumbnails, and the local YouTube token under `out/`.
+## What you need
 
-AI-generated copy is based on the clip transcript. It is a suggestion, not a guarantee of views or reach.
+- Windows, macOS, or Linux.
+- Python 3.12 recommended.
+- FFmpeg and FFprobe.
+- Internet access for installing packages, downloading YouTube sources, and fetching speech or vision models on first use.
+- For YouTube URL downloads, Node.js 22+ or Deno 2.3+ is recommended. Without a supported JavaScript runtime, some YouTube videos may fail to download. Local video files do not need yt-dlp or this runtime.
+- Optional: a Groq API key for visual category suggestions, AI candidate review, and AI-generated upload copy.
+- Optional: a Google OAuth Desktop app client for uploading directly to YouTube.
 
-## Requirements
+Speech recognition and rendering run on your computer. The selected Whisper model downloads the first time it is used. GPU acceleration is optional; the app falls back to CPU if CUDA is unavailable.
 
-- Python 3.12 is the recommended version. Python 3.10 or newer is required by the code, but dependency-wheel availability can vary by OS and Python version.
-- FFmpeg **and** FFprobe available on `PATH`.
-- Internet access to download YouTube sources, Python packages, and speech-recognition models.
-- `yt-dlp` is installed from `requirements.txt` for YouTube URL downloads.
-- A Groq API key is optional. Without it, basic signal ranking and transcript-based metadata remain available; AI re-ranking and AI metadata generation need the key.
-- A Google OAuth Desktop app client is optional and only needed for YouTube upload.
+## Step 1: Download the project
 
-Speech recognition runs locally with faster-whisper. The selected model downloads on first use; larger models take longer and use more memory. The default caption model is `large-v3`. Set `CAPTION_WHISPER_MODEL` to another faster-whisper model to change it. GPU/CUDA support is optional; automatic device selection falls back to CPU when CUDA is unavailable.
+Open Terminal, PowerShell, or Command Prompt and run:
 
-## Install
+```bash
+git clone https://github.com/3000sagar/shorts-studio.git
+cd shorts-studio
+```
 
-Use the commands for your operating system. Run them from the repository root (the folder containing `requirements.txt`).
+If you already downloaded the repository, open a terminal in the folder containing `requirements.txt` instead.
+
+## Step 2: Install system tools
 
 ### Windows PowerShell
 
-Install Python 3.12 and FFmpeg. With [winget](https://learn.microsoft.com/windows/package-manager/winget/):
+Install Python 3.12, FFmpeg, and Node.js LTS:
 
 ```powershell
 winget install Python.Python.3.12
 winget install Gyan.FFmpeg
+winget install OpenJS.NodeJS.LTS
 ```
 
-Close and reopen PowerShell after installation, then check that Python, FFmpeg, and FFprobe are on `PATH`:
+Close and reopen PowerShell, then check the installations:
 
 ```powershell
 py -3.12 --version
 ffmpeg -version
 ffprobe -version
+node --version
 ```
 
-Create an isolated environment and install the pinned Python dependencies:
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-If PowerShell blocks activation, you can skip activation and call the virtual-environment Python directly:
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+Node.js should report version 22 or newer. Deno 2.3+ is an alternative; see [Deno's installation page](https://docs.deno.com/runtime/getting_started/installation/).
 
 ### macOS
 
-Install Python 3.12 and FFmpeg with Homebrew:
+With [Homebrew](https://brew.sh/), install Python, FFmpeg, and Node.js:
 
 ```bash
-brew install python@3.12 ffmpeg
+brew install python@3.12 ffmpeg node
 python3.12 --version
 ffmpeg -version
 ffprobe -version
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+node --version
 ```
 
+Node.js should report version 22 or newer. Deno 2.3+ is also supported.
+
 ### Debian or Ubuntu Linux
+
+Install Python, FFmpeg, and the Python virtual environment package:
 
 ```bash
 sudo apt update
@@ -88,129 +74,146 @@ sudo apt install -y python3.12 python3.12-venv ffmpeg
 python3.12 --version
 ffmpeg -version
 ffprobe -version
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
 ```
 
-On other Linux distributions, install Python 3.12 and FFmpeg using that distribution's package manager, then use the same virtual-environment commands. Some systems may need their development/compiler tools to install Python packages if a compatible wheel is unavailable.
+Install Node.js 22+ using the [official Node.js instructions](https://nodejs.org/en/download) or install Deno 2.3+ from [Deno's installation page](https://docs.deno.com/runtime/getting_started/installation/). Confirm it is available with `node --version` or `deno --version`.
 
-## Optional configuration
+On other Linux distributions, install Python 3.12, FFmpeg/FFprobe, and one supported JavaScript runtime with that distribution's package manager or the official installation instructions above.
 
-### Groq AI features
+## Step 3: Create a Python environment and install dependencies
 
-Create a `.env` file in the repository root (next to `config.yaml`) if you want AI re-ranking and AI-generated upload copy:
+Use a virtual environment so the project's packages stay separate from system Python.
+
+### Windows PowerShell
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### macOS or Linux
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+The dependency file includes yt-dlp and its YouTube challenge solver. If installation fails, check that the virtual environment is active or run pip through the `.venv` Python shown above.
+
+## Step 4: (Optional) Configure AI features
+
+The basic pipeline works without a Groq API key. Without one, choose the category and layout yourself; the app still ranks candidates from available signals and creates basic transcript-based upload copy. AI candidate reviews, automatic visual category suggestions, and refreshing AI copy fields require a key.
+
+To enable those features, create a `.env` file in the project folder next to `config.yaml`:
 
 ```dotenv
 GROQ_API_KEY=your_groq_api_key
-# Optional; defaults to openai/gpt-oss-120b
 GROQ_MODEL=openai/gpt-oss-120b
+# Optional. If omitted, the app uses its default vision model.
+GROQ_VISION_MODEL=qwen/qwen3.8-27b
 ```
 
-Keep the real key private. Do not paste it into issues or commit `.env`. Without a key, the project still runs its audio, transcript, and visual pipeline, uses the available signals for ranking, and makes basic transcript-based packaging suggestions. Refreshing AI-generated fields requires the key.
+Keep the real key private. Do not share it in screenshots, issues, or public posts, and do not commit `.env`. When Groq features are enabled, sampled frame sheets and transcript or candidate text may be sent to Groq for analysis or copy suggestions. The source video and rendered files remain on your computer unless you upload a Short.
 
-### YouTube upload
+## Step 5: Start the dashboard
 
-YouTube upload is optional. To enable it:
+Run the command from the project folder.
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), create or choose a project and enable **YouTube Data API v3**.
-2. Configure the OAuth consent screen. While the app is in Testing mode, add the Google account you will use as a test user.
-3. Create an OAuth client ID of type **Desktop app** and download its JSON file.
-4. Place that downloaded file at the repository root, named exactly `client_secret.json`.
-5. Start the dashboard and select **Connect YouTube**. Sign in and choose the Google/YouTube account that owns the channel you intend to use.
-
-The app requests YouTube upload and read-only YouTube channel scopes. Its OAuth token is saved at `out/youtube_token.json`, not in `.env`. Do not share or commit `client_secret.json` or the token. The repository `.gitignore` excludes both. If Google blocks sign-in during testing, check that the signed-in account is listed as a test user on the OAuth consent screen.
-
-**Multiple channels under one Google account:** the current app does not provide a channel picker. It uses the first channel returned by Google's API for the signed-in account. If you manage multiple channels with the same Google login, verify the connected channel name in the dashboard before uploading. A channel picker is needed to select a different channel reliably.
-
-## Run the dashboard
-
-Start the server from the repository root:
-
-```bash
-python -m shorts ui
-```
-
-Then open <http://127.0.0.1:8765> in your browser. On Windows, you can also double-click `start_dashboard.bat`; it uses the project's `venv` if present, otherwise it uses the `python` found on `PATH`. If you created `.venv`, start with its interpreter explicitly:
+### Windows PowerShell
 
 ```powershell
 .\.venv\Scripts\python.exe -m shorts ui --host 127.0.0.1 --port 8765
 ```
 
+### macOS or Linux
+
 ```bash
 .venv/bin/python -m shorts ui --host 127.0.0.1 --port 8765
 ```
 
-Keep the terminal open while using the dashboard. Press `Ctrl+C` in that terminal to stop the server. By default, the dashboard binds to `127.0.0.1` so it is only available on your computer. Avoid binding to `0.0.0.0` on an untrusted network.
+Keep the terminal open while you use the app. Open <http://127.0.0.1:8765> in your browser. Press `Ctrl+C` in the terminal to stop the dashboard.
 
-### Dashboard workflow
+On Windows, you can also double-click `start_dashboard.bat`. It uses `.venv` or `venv` when present, and falls back to the system `python` command otherwise.
 
-1. Paste a YouTube video URL or enter a local video path.
-2. Choose how many candidate moments to find, then start analysis.
-3. Let download, analysis, transcription, ranking, and previews finish. YouTube replay heatmaps and live chat are optional signals and may not exist for every source.
-4. Review the candidates and select the moments you want.
-5. Adjust facecam/gameplay regions if needed, then render the selected clips.
-6. Review the video, captions, thumbnail choices, and editable upload fields. Use the refresh action on an individual field to generate a replacement when AI metadata is enabled.
-7. Download the MP4, or connect YouTube, confirm the selected channel and visibility, and upload.
+The dashboard accepts loopback addresses only (`127.0.0.1`, `::1`, or `localhost`). It rejects non-local Host headers and cross-origin state-changing requests. It is designed for your own computer, not exposure to a LAN or the public internet.
 
-Jobs can be paused and resumed at safe checkpoints. A finished clip is reused when a render is retried. If the dashboard is closed during transcription, that transcription stage may need to run again; cached downloads and completed signal analysis are retained where possible.
+## Step 6: Make a Short
 
-## Command line
+1. Paste a YouTube URL or enter the full path to a local video file. Choose how many candidate moments to find, then click **Analyze & find moments**.
+2. Wait while the app downloads or reuses the source and samples frames. Review the suggested category and layout. Confirm or change them before full analysis starts. Without Groq vision, select the category and layout yourself.
+3. Wait for speech transcription, audio and visual analysis, ranking, and previews. Replay heatmaps and live chat are extra signals; some sources do not provide them.
+4. Review candidate previews, transcripts, scores, and explanations. Scores help rank moments from available evidence; they are not view forecasts. Select the moments you want to turn into Shorts.
+5. Click **Plan selected**. Review the hook, ending, pacing notes, and framing for each selected moment. Change the layout if needed and plan again to preview the change.
+6. Click **Render planned**. The app renders only selected, planned clips as 1080 × 1920 vertical videos with timed captions, then checks the output file.
+7. Watch the rendered preview. Edit the title, thumbnail words, caption, description, tags, and visibility. Refresh individual copy fields when Groq is configured. Three thumbnail options are provided when available.
+8. Download the MP4, or connect YouTube and click **Upload to YouTube**. Choose Public, Private, or Unlisted for each clip. Uploading is a separate, explicit action.
+
+### How the layouts work
+
+- **Gaming with a detected facecam:** gameplay appears above and the gamer below. Facecam detection can find a camera in different parts of the source frame.
+- **Gaming without a detected facecam:** the app keeps the full source frame over a blurred background.
+- **Stand-up, talking head, or vlog:** the app uses a portrait crop when it finds a stable face; otherwise, it keeps the complete source frame over a blurred background.
+- **Reaction, podcast, tutorial, sports, animation, and other formats:** confirm the suggested category and choose an available layout that preserves the important context.
+
+The category suggestion is based on sampled frames, not a full visual understanding of every second. Review the category, framing, and rendered preview before publishing. AI suggestions and scores cannot guarantee views or reach.
+
+## Step 7: (Optional) Enable YouTube uploads
+
+You can use the app without connecting YouTube. To upload from the dashboard:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project and enable **YouTube Data API v3**.
+2. Configure the OAuth consent screen. While it is in Testing mode, add your Google account as a test user.
+3. Create an OAuth client ID with type **Desktop app** and download its JSON file.
+4. Place the file in the project folder and name it exactly `client_secret.json`.
+5. Start the dashboard, click **Connect YouTube**, and complete Google sign-in.
+6. Check the connected channel name in the dashboard before uploading.
+
+The app stores its OAuth token at `out/youtube_token.json`. Do not share or commit `client_secret.json` or the token. If your Google account manages multiple channels, note that the app currently uses the first channel returned by Google's API; it does not have a channel picker.
+
+## Where files are saved
+
+Dashboard jobs, downloaded sources, analysis artifacts, previews, rendered Shorts, and thumbnail options are stored under `out/jobs/`. Reusable source downloads and analysis caches are stored under `cache/`. Keep a backup of any outputs you want to preserve. These folders can contain large video files.
+
+## Command-line use (optional)
 
 Find and rank moments without opening the dashboard:
 
 ```bash
 python -m shorts pick "https://www.youtube.com/watch?v=VIDEO_ID"
-python -m shorts pick "/path/to/gameplay.mp4" --top 10
+python -m shorts pick "/path/to/video.mp4" --top 10
 ```
 
 Add `--render` to render the current top candidates:
 
 ```bash
-python -m shorts pick "/path/to/gameplay.mp4" --top 5 --render
+python -m shorts pick "/path/to/video.mp4" --top 5 --render
 ```
 
-Evaluate ranking against the project's labels CSV:
+Use `python -m shorts --help` and `python -m shorts pick --help` to see available options. On Windows, replace `python` with `.\.venv\Scripts\python.exe`; on macOS or Linux, use `.venv/bin/python`.
 
-```bash
-python -m shorts eval --labels labels.csv
-```
+## Settings
 
-Use `python -m shorts --help`, `python -m shorts pick --help`, and `python -m shorts eval --help` for available options. On Windows without virtual-environment activation, replace `python` with `.\.venv\Scripts\python.exe` in these commands.
-
-## Configuration and output
-
-- `config.yaml` controls analysis signal weights, clip boundaries, candidate counts, and output preferences.
-- `.env` holds optional local environment settings such as the Groq API key.
-- `CAPTION_WHISPER_MODEL` changes the model used to transcribe each selected clip for captions (default: `large-v3`).
-- `CAPTION_WHISPER_DEVICE` selects `auto`, `cpu`, or `cuda` for caption transcription (default: `auto`).
-- `WHISPER_MODEL` and `WHISPER_DEVICE` control full-source transcription (defaults: `small` and `auto`).
-- `out/jobs/` contains dashboard job state, downloaded sources, analysis artifacts, previews, rendered MP4s, and thumbnail options.
-- `cache/` contains reusable source and analysis data.
-
-These generated directories and credential files are ignored by Git. Back up any outputs you want to keep before deleting them.
-
-## Video layout and limits
-
-The final render is 1080 × 1920. The default automatic facecam crop assumes the camera overlay is in the lower-left area of the source; inspect the preview and adjust the crop controls for other layouts. The gameplay panel uses the source frame and can be adjusted separately. Rendering to 1080 × 1920 does not add detail missing from a low-resolution source.
-
-YouTube replay heatmap and replay chat are not available for every source. First-time speech-model downloads and transcription can take several minutes or longer depending on the source length, hardware, and selected model. YouTube may also take time to process a newly uploaded video before its custom thumbnail can be applied.
+- `config.yaml` controls ranking signals, clip boundaries, candidate counts, and output preferences.
+- `WHISPER_MODEL` and `WHISPER_DEVICE` control full-source transcription. Defaults: `small` and `auto`.
+- `CAPTION_WHISPER_MODEL` and `CAPTION_WHISPER_DEVICE` control caption transcription. Defaults: `large-v3` and `auto`.
+- Set the device to `cuda` to request CUDA, `cpu` to use the processor, or `auto` to let the app choose.
+- On Windows, the app looks for CUDA 12 and cuDNN 9 DLLs in standard NVIDIA Toolkit folders and `Downloads\cuBLAS.and.cuDNN_CUDA12*`. For a custom location, set `CUDA_RUNTIME_DLL_DIR` or place the DLLs in the project `cuda-runtime` folder. CPU mode remains available if CUDA cannot be loaded.
 
 ## Troubleshooting
 
-- **`ffmpeg` or `ffprobe` not found:** install FFmpeg, reopen the terminal, and verify both commands work.
-- **YouTube download fails:** update the environment with `python -m pip install --upgrade yt-dlp`; some videos may also be unavailable to download.
-- **Dashboard port is already in use:** stop the other Shorts Studio server with `Ctrl+C`, or choose another port, for example `python -m shorts ui --port 8766`.
-- **YouTube endpoints return 404 or the page says routes were not loaded:** stop the old dashboard process and start the app again from this repository root using the virtual-environment Python. Reload the page afterward.
-- **Google OAuth says access is blocked:** if the consent screen is in Testing mode, add the account as a test user in Google Cloud and reconnect.
-- **YouTube authorization or upload fails:** confirm that YouTube Data API v3 is enabled, the signed-in account has a channel, and the connected channel shown in the dashboard is the intended one. With multiple channels on one Google account, see the limitation above.
-- **AI packaging or refresh fails:** check that `.env` is in the repository root and contains a valid `GROQ_API_KEY`.
-- **Caption transcription fails or is slow:** allow the initial model download to complete, check free disk space and memory, or set `CAPTION_WHISPER_MODEL` to a smaller supported faster-whisper model.
-- **Requirements install fails:** use Python 3.12 in a fresh virtual environment and rerun the install command. Avoid installing into the global Python environment.
+- **`python` or `ffmpeg` is not found:** close and reopen the terminal after installation. Check `py -3.12 --version` (Windows) or `python3.12 --version` (macOS/Linux), plus `ffmpeg -version` and `ffprobe -version`.
+- **YouTube URL download returns HTTP 403:** update the project dependencies with `.venv`'s Python and check that Node.js 22+ or Deno 2.3+ is installed. YouTube may still restrict a video by region, age, account access, or its current download formats.
+- **The dashboard shows 404 for YouTube routes or requests a restart:** stop the dashboard with `Ctrl+C`, reopen it from the project folder using the `.venv` Python command above, then reload the browser page.
+- **Google says the app is blocked:** add the account as a test user on the OAuth consent screen while the app is in Testing mode.
+- **YouTube channel or upload is wrong:** check the connected channel name and per-video visibility before clicking upload. Multiple channels under one account are not selectable in the current version.
+- **AI category suggestion, review, or copy refresh is unavailable:** check that `.env` is in the project root and contains a valid `GROQ_API_KEY`. Without the key, choose category and layout manually and use the basic transcript copy.
+- **Transcription is slow or fails:** the first run downloads the selected speech model. Allow that download to finish, check disk space and memory, or set `CAPTION_WHISPER_MODEL` to a smaller supported model.
+- **CUDA is unavailable:** continue on CPU or check that compatible CUDA 12 and cuDNN 9 libraries are installed and discoverable.
 
 ## Privacy and security
 
-The dashboard is a local application. Source videos, job data, model caches, OAuth tokens, and generated files are stored locally unless you choose to connect an external service. YouTube downloads and uploads use YouTube/Google services; optional AI re-ranking and metadata generation send candidate/transcript text to Groq. Review Groq's current data practices before enabling those features.
+The dashboard listens on loopback only. It checks request Host and browser Origin headers, limits JSON request bodies to 2 MB, and sends browser security headers. It is intended for use on your own computer, not exposure to a LAN or the public internet. Source videos, jobs, model caches, OAuth tokens, and generated files are stored locally. Optional Groq features send selected frame sheets and transcript or candidate text to Groq. YouTube downloads and uploads communicate with YouTube/Google; a clip is uploaded only after you choose a visibility setting and click the upload button.
 
-Never commit `.env`, `client_secret.json`, `out/youtube_token.json`, source videos, or generated private material.
+The repository ignores `.env` files, Google OAuth client and token files, private keys, local CUDA runtime folders, source caches, and generated outputs. Never commit API keys, `client_secret.json`, `out/youtube_token.json`, source videos, or generated private material.

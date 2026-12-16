@@ -30,5 +30,5 @@ The dashboard supports per-video Pause/Resume at safe checkpoints. Transcription
 - Inspect dashboard and end-to-end output on representative high-resolution VODs.
 - Calibrate facecam/game crops for the actual stream sources; automatic crop is a starting point.
 - Evaluate ranking with a broader labeled dataset and tune weights from results.
-- YouTube upload is not connected; completed clips are local MP4s ready for manual upload.
+- Review the selected YouTube channel and visibility before each upload; the app currently uses the first channel returned by Google.
 - A 1080×1920 output cannot recover detail from a low-resolution source.

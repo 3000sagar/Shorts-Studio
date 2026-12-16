@@ -136,7 +136,7 @@ def cmd_pick(args: argparse.Namespace) -> None:
     # ---------------------------------------------------------------
     # Step 3: Combine signals and pick peaks
     # ---------------------------------------------------------------
-    from .picker import combine_signals, pick_peaks, build_candidates, generate_preview_strip
+    from .picker import combine_signals, pick_peaks, build_candidates, generate_preview_strip, apply_category_signal_weights
     import numpy as np
 
     logger.info("Combining signals and finding candidate moments...")
@@ -151,6 +151,8 @@ def cmd_pick(args: argparse.Namespace) -> None:
     candidates = build_candidates(
         peaks, combined, signals, words, audio_rms, duration, cfg
     )
+    category = getattr(args, "category", "gaming") or "gaming"
+    candidates = apply_category_signal_weights(candidates, category)
     logger.info(f"Built {len(candidates)} candidates after boundary snapping")
 
     # ---------------------------------------------------------------
@@ -166,7 +168,7 @@ def cmd_pick(args: argparse.Namespace) -> None:
     from .signals.llm_rerank import rerank_candidates
     logger.info("Starting candidate re-ranking...")
     wait_if_paused(control_file, "before candidate re-ranking")
-    candidates = rerank_candidates(candidates, groq_key, groq_model, cfg)
+    candidates = rerank_candidates(candidates, groq_key, groq_model, cfg, category=category)
     wait_if_paused(control_file, "after candidate re-ranking")
 
     # ---------------------------------------------------------------
@@ -179,6 +181,8 @@ def cmd_pick(args: argparse.Namespace) -> None:
             "video_path": str(video_path),
             "duration": duration,
             "title": (info or {}).get("title") or video_path.stem,
+            "content_category": category,
+            "content_layout": getattr(args, "layout", "gameplay_split"),
         }, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -298,6 +302,9 @@ def main() -> None:
     pick_p = sub.add_parser("pick", help="Find moments and optionally render clips")
     pick_p.add_argument("source", help="YouTube URL or local video file path")
     pick_p.add_argument("--top", type=int, default=None, help="Number of clips (default from config)")
+    from .content_profile import CATEGORIES, LAYOUTS
+    pick_p.add_argument("--category", choices=CATEGORIES, default="gaming", help="Confirmed source content category")
+    pick_p.add_argument("--layout", choices=LAYOUTS, default="gameplay_split", help="Confirmed default render layout")
     pick_p.add_argument("--render", action="store_true", help="Render clips via gameclip.py")
     pick_p.add_argument("--output-dir", default=None, help=argparse.SUPPRESS)
     pick_p.add_argument("--control-file", default=None, help=argparse.SUPPRESS)

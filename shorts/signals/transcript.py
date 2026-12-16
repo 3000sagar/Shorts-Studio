@@ -15,6 +15,7 @@ import numpy as np
 
 from ..utils import STEP, percentile_norm, smooth, cache_dir, file_hash, load_cached, save_cache
 from ..control import wait_if_paused
+from ..cuda_runtime import configure_cuda_dll_path
 
 logger = logging.getLogger("shorts")
 
@@ -43,6 +44,11 @@ def transcribe(
         return cached
 
     logger.info(f"Transcribing with faster-whisper (model={whisper_model}, device={whisper_device})...")
+
+    if not whisper_device or whisper_device.lower() != "cpu":
+        cuda_dll_dir = configure_cuda_dll_path()
+        if cuda_dll_dir:
+            logger.info("CUDA runtime DLLs are ready from %s", cuda_dll_dir)
 
     try:
         from faster_whisper import WhisperModel

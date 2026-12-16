@@ -75,6 +75,8 @@ cutting:
   sentence_end_lookahead: 8   # allow the payoff to finish its sentence before cutting
   min_separation: 45      # minimum seconds between clip peaks (no overlap)
   hook_window: 2.0        # first N seconds must have action/speech
+  hook_teaser_duration: 2.5 # strongest in-cut moment to move to the opening
+  visual_hook_threshold: 0.70  # normalized motion score needed for visual opening evidence
   dead_air_threshold: 0.02     # RMS below this is "dead air"
 
 # Peak picking

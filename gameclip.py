@@ -108,7 +108,50 @@ def load_words(path: str, ms: bool, start: float, dur: float):
     return out
 
 
+def align_hook_boundaries_to_words(words, hook_start: float, hook_end: float,
+                                   total_duration: float) -> tuple[float, float]:
+    """Keep a hook boundary from splitting a spoken word in the final ASR pass."""
+    for word in words:
+        start, end = float(word["s"]), float(word["e"])
+        if start < hook_start < end:
+            hook_start = start
+        if start < hook_end < end:
+            hook_end = end
+    return max(0.0, hook_start), min(total_duration, hook_end)
+
+
+def reorder_words_for_hook(words, total_duration: float, hook_start: float, hook_end: float):
+    """Move hook words to the first segment and remap all remaining word times."""
+    segments = [(hook_start, hook_end), (0.0, hook_start), (hook_end, total_duration)]
+    offsets = []
+    cursor = 0.0
+    for seg_start, seg_end in segments:
+        offsets.append(cursor)
+        cursor += seg_end - seg_start
+
+    mapped = []
+    for word in words:
+        word_start, word_end = float(word["s"]), float(word["e"])
+        for (seg_start, seg_end), offset in zip(segments, offsets):
+            overlap_start = max(word_start, seg_start)
+            overlap_end = min(word_end, seg_end)
+            if overlap_end <= overlap_start:
+                continue
+            item = dict(word)
+            item["s"] = round(offset + overlap_start - seg_start, 4)
+            item["e"] = round(offset + overlap_end - seg_start, 4)
+            mapped.append(item)
+    return sorted(mapped, key=lambda word: (word["s"], word["e"]))
+
+
 def transcribe(src: str, start: float, dur: float, model_name: str, lang, work: str):
+    try:
+        from shorts.cuda_runtime import configure_cuda_dll_path
+        cuda_dll_dir = configure_cuda_dll_path()
+        if cuda_dll_dir:
+            print(f"Using CUDA libraries from {cuda_dll_dir}")
+    except ImportError:
+        pass
     try:
         from faster_whisper import WhisperModel
     except ImportError:
@@ -269,7 +312,7 @@ def choose_colours(phrases, frames, fps, mode, fixed_hue, cover_thr, min_hold, s
 
 
 def sample_frames(src, start, dur, game_fc, fps=4):
-    fc = f"{game_fc};[g]fps={fps},scale=64:36[o]"
+    fc = f"{game_fc};[layout]fps={fps},scale=64:36[o]"
     p = run(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", src,
              "-filter_complex", fc, "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
     n = len(p.stdout) // (64 * 36 * 3)
@@ -281,9 +324,9 @@ def sample_frames(src, start, dur, game_fc, fps=4):
 # --------------------------------------------------------------------------
 # layout + captions
 # --------------------------------------------------------------------------
-def game_filter(game, top_h, fit, focus):
+def game_filter(game, top_h, fit, focus, input_video="[0:v]"):
     x, y, w, h = game
-    base = f"[0:v]crop={w}:{h}:{x}:{y}"
+    base = f"{input_video}crop={w}:{h}:{x}:{y}"
     if fit == "cover":
         return (f"{base},scale={W}:{top_h}:force_original_aspect_ratio=increase,"
                 f"crop={W}:{top_h}:(iw-{W})*{focus}:(ih-{top_h})/2[g]")
@@ -292,10 +335,67 @@ def game_filter(game, top_h, fit, focus):
             f"[b]scale={W}:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[g]")
 
 
-def cam_filter(cam, bot_h):
+def cam_filter(cam, bot_h, input_video="[0:v]"):
     x, y, w, h = cam
-    return (f"[0:v]crop={w}:{h}:{x}:{y},scale={W}:{bot_h}:force_original_aspect_ratio=increase,"
+    return (f"{input_video}crop={w}:{h}:{x}:{y},scale={W}:{bot_h}:force_original_aspect_ratio=increase,"
             f"crop={W}:{bot_h}[c]")
+
+
+def compose_layout_filter(layout, game, cam=None, top_h=1152, fit="cover", focus=0.5,
+                          input_video="[0:v]", cam_input_video=None):
+    """Build a vertical composition while preserving full-frame context when needed."""
+    if layout == "gameplay_split":
+        if cam is None:
+            raise ValueError("gameplay_split requires a detected or manually selected facecam crop")
+        gfc = game_filter(game, top_h, fit, focus, input_video)
+        cfc = cam_filter(cam, H - top_h, cam_input_video or input_video)
+        return f"{gfc};{cfc};[g][c]vstack=inputs=2[layout]"
+
+    if layout not in {"portrait_focus", "full_frame", "screen_fit"}:
+        raise ValueError(f"unsupported content layout: {layout}")
+
+    if layout == "portrait_focus":
+        # Fill the canvas with a portrait crop focused on the recurring face.
+        return (f"{input_video}scale={W}:{H}:force_original_aspect_ratio=increase,"
+                f"crop={W}:{H}:(iw-{W})*{max(0.0,min(1.0,float(focus)))}:(ih-{H})/2[layout]")
+
+    # Wide or multi-subject sources remain intact in a readable foreground,
+    # with a blurred, enlarged copy filling the portrait canvas behind it.
+    return (f"{input_video}split[bg0][fg0];"
+            f"[bg0]scale={W//2}:{H//2}:force_original_aspect_ratio=increase,"
+            f"crop={W//2}:{H//2},boxblur=20:4,scale={W}:{H}[bg];"
+            f"[fg0]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2[layout]")
+
+
+def hook_reorder_filters(hook_start: float, hook_end: float, total_duration: float,
+                         has_audio: bool, split_for_composition: bool = True) -> tuple[list[str], str | None]:
+    """Build FFmpeg filters for hook-first, then chronological remainder."""
+    segments = [(hook_start, hook_end), (0.0, hook_start), (hook_end, total_duration)]
+    segments = [(start, end) for start, end in segments if end - start > 0.01]
+    filters = [f"[0:v]split={len(segments)}" + "".join(f"[vin{i}]" for i in range(len(segments)))]
+    video_labels = []
+    audio_labels = []
+    for i, (start, end) in enumerate(segments):
+        filters.append(
+            f"[vin{i}]trim=start={start:.4f}:end={end:.4f},setpts=PTS-STARTPTS[vseg{i}]"
+        )
+        video_labels.append(f"[vseg{i}]")
+    filters.append("".join(video_labels) + f"concat=n={len(segments)}:v=1:a=0[vhook]")
+    if split_for_composition:
+        filters.append("[vhook]split=2[gsrc][csrc]")
+
+    audio_map = None
+    if has_audio:
+        filters.append(f"[0:a]asplit={len(segments)}" + "".join(f"[ain{i}]" for i in range(len(segments))))
+        for i, (start, end) in enumerate(segments):
+            filters.append(
+                f"[ain{i}]atrim=start={start:.4f}:end={end:.4f},asetpts=PTS-STARTPTS[aseg{i}]"
+            )
+            audio_labels.append(f"[aseg{i}]")
+        filters.append("".join(audio_labels) + f"concat=n={len(segments)}:v=0:a=1[ahook]")
+        audio_map = "[ahook]"
+    return filters, audio_map
 
 
 def ts(t: float) -> str:
@@ -486,10 +586,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-i", "--input", required=True, help="source video (stream VOD, 16:9 usually)")
     ap.add_argument("-o", "--out", required=True, help="output .mp4")
-    ap.add_argument("--cam", required=True, help="streamer-cam rectangle in the source: x:y:w:h")
+    ap.add_argument("--cam", help="streamer-cam rectangle in the source: x:y:w:h")
+    ap.add_argument("--layout", choices=["gameplay_split", "portrait_focus", "full_frame", "screen_fit"],
+                    default="gameplay_split", help="content-aware vertical composition")
+    ap.add_argument("--focus-x", type=float, default=0.5, help="portrait crop focus, 0=left to 1=right")
     ap.add_argument("--game", help="gameplay rectangle in the source: x:y:w:h (default: whole frame)")
     ap.add_argument("--start", type=float, default=0.0, help="clip start, seconds into the source")
     ap.add_argument("--dur", type=float, help="clip length in seconds (default: to the end)")
+    ap.add_argument("--hook-start", type=float, help="selected-clip offset for the cold-open hook")
+    ap.add_argument("--hook-end", type=float, help="selected-clip offset where the cold-open hook ends")
     ap.add_argument("--top-h", type=int, default=1152, help="height of the gameplay panel (cam gets the rest)")
     ap.add_argument("--game-fit", choices=["cover", "contain"], default="cover",
                     help="cover: crop to fill the panel. contain: whole 16:9 frame over a blurred copy")
@@ -533,18 +638,31 @@ def main():
     if not os.path.isfile(src):
         die(f"input not found: {src}")
     sw, sh_, total = probe(src)
-    cam = parse_rect(a.cam, "cam")
+    cam = parse_rect(a.cam, "cam") if a.cam else None
     game = parse_rect(a.game, "game") if a.game else (0, 0, sw, sh_)
-    for nm, (x, y, w, h) in (("cam", cam), ("game", game)):
+    if a.layout == "gameplay_split" and cam is None:
+        die("gameplay_split needs --cam; choose another layout when there is no facecam")
+    for nm, rect in (("cam", cam), ("game", game)):
+        if rect is None:
+            continue
+        x, y, w, h = rect
         if x < 0 or y < 0 or x + w > sw or y + h > sh_:
             die(f"--{nm} rectangle {x}:{y}:{w}:{h} is outside the {sw}x{sh_} source")
     start = max(a.start, 0.0)
     dur = a.dur if a.dur else total - start
     if dur <= 0:
         die("--start is past the end of the video")
+    has_hook = a.hook_start is not None or a.hook_end is not None
+    if has_hook:
+        if a.hook_start is None or a.hook_end is None:
+            die("--hook-start and --hook-end must be supplied together")
+        if not (0 <= a.hook_start < a.hook_end <= dur):
+            die("hook offsets must be inside the selected clip")
+        if a.hook_start <= 0.01:
+            has_hook = False  # the chosen hook is already at the opening
     top_h = a.top_h - a.top_h % 2
     bot_h = H - top_h
-    cap_y = a.caption_y if a.caption_y is not None else top_h
+    cap_y = a.caption_y if a.caption_y is not None else (top_h if a.layout == "gameplay_split" else 1710)
 
     work = tempfile.mkdtemp(prefix="gameclip_")
     try:
@@ -567,9 +685,14 @@ def main():
             words = transcribe(src, start, dur, a.model, a.lang, work)
         else:
             words = load_words(a.words, a.words_ms, start, dur)
+        if has_hook:
+            a.hook_start, a.hook_end = align_hook_boundaries_to_words(
+                words, a.hook_start, a.hook_end, dur,
+            )
+            words = reorder_words_for_hook(words, dur, a.hook_start, a.hook_end)
         phrases = make_phrases(words, a.max_words, max_chars, a.gap)
 
-        gfc = game_filter(game, top_h, a.game_fit, a.game_focus)
+        gfc = compose_layout_filter(a.layout, game, cam, top_h, a.game_fit, a.focus_x)
         # white letters + white glow never use the scene colour, so skip the colour analysis
         colour_unused = a.style == "gradient" and a.fill == "white" and a.glow == "white"
         mode, fixed_hue = a.color_mode, None
@@ -585,6 +708,10 @@ def main():
             frames, fps = np.zeros((0, 36, 64, 3), np.uint8), 4
         else:
             frames, fps = sample_frames(src, start, dur, gfc)
+            if has_hook and len(frames):
+                h0 = min(len(frames), max(0, round(a.hook_start * fps)))
+                h1 = min(len(frames), max(h0, round(a.hook_end * fps)))
+                frames = np.concatenate((frames[h0:h1], frames[:h0], frames[h1:]), axis=0)
         choose_colours(phrases, frames, fps, mode, fixed_hue,
                        a.cover_threshold, a.min_hold, a.switch_deg)
 
@@ -601,12 +728,40 @@ def main():
         write_ass(os.path.join(work, "captions.ass"), phrases, a.font, a.fontsize, cap_y, a.style, cal,
                   glow_white=(a.glow == "white"), fill_white=(a.fill == "white"))
 
-        fc = (f"{gfc};{cam_filter(cam, bot_h)};[g][c]vstack=inputs=2[st];"
-              f"[st]ass=captions.ass{fonts_opt}[v]")
+        game_input = "[0:v]"
+        cam_input = "[0:v]"
+        audio_map = "0:a?"
+        prefix_filters = []
+        if has_hook:
+            probe_audio = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                 "stream=index", "-of", "csv=p=0", src],
+                capture_output=True, text=True,
+            )
+            has_audio = probe_audio.returncode == 0 and bool(probe_audio.stdout.strip())
+            prefix_filters, reordered_audio = hook_reorder_filters(
+                a.hook_start, a.hook_end, dur, has_audio,
+                split_for_composition=(a.layout == "gameplay_split"),
+            )
+            if a.layout == "gameplay_split":
+                game_input, cam_input = "[gsrc]", "[csrc]"
+            else:
+                game_input = cam_input = "[vhook]"
+            audio_map = reordered_audio
+        fc = ";".join(prefix_filters + [
+            compose_layout_filter(
+                a.layout, game, cam, top_h, a.game_fit, a.focus_x,
+                game_input, cam_input,
+            ),
+            f"[layout]ass=captions.ass{fonts_opt}[v]",
+        ])
         cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", src,
-               "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
+               "-filter_complex", fc, "-map", "[v]"]
+        if audio_map:
+            cmd.extend(["-map", audio_map])
+        cmd.extend([
                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(a.crf), "-pix_fmt", "yuv420p",
-               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out]
+               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out])
         run(cmd, cwd=work)          # cwd=work so 'captions.ass' needs no path escaping (Windows-safe)
         print(f"done -> {out}")
         if a.keep:

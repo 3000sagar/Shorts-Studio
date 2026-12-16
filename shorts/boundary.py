@@ -286,16 +286,18 @@ def _snap_to_gap_edge(
     return best
 
 
-def check_hook(
+def detect_hook_evidence(
     clip_start: float,
     words: list[dict[str, Any]],
     audio_rms: np.ndarray | None,
     hook_window: float = 2.0,
     dead_air_thresh: float = 0.02,
-) -> bool:
+    visual_signal: np.ndarray | None = None,
+    visual_threshold: float = 0.70,
+) -> str | None:
     """
-    Check if the first `hook_window` seconds of a clip have action/speech.
-    Returns True if there's a hook (speech or audio activity).
+    Identify speech, audio activity, or a visual-motion burst in the first
+    `hook_window` seconds. Motion supports a hook; it does not prove interest.
     """
     hook_end = clip_start + hook_window
 
@@ -306,7 +308,7 @@ def check_hook(
     ) if words else False
 
     if has_speech:
-        return True
+        return "speech"
 
     # Check for audio activity in hook window
     if audio_rms is not None:
@@ -315,6 +317,27 @@ def check_hook(
         if bin_start < len(audio_rms) and bin_end <= len(audio_rms):
             hook_rms = audio_rms[bin_start:bin_end]
             if hook_rms.mean() > dead_air_thresh * 3:
-                return True
+                return "audio"
 
-    return False
+    if visual_signal is not None:
+        bin_start = max(0, int(clip_start / STEP))
+        bin_end = min(len(visual_signal), int(hook_end / STEP))
+        if bin_start < bin_end and float(np.max(visual_signal[bin_start:bin_end])) >= visual_threshold:
+            return "visual motion"
+    return None
+
+
+def check_hook(
+    clip_start: float,
+    words: list[dict[str, Any]],
+    audio_rms: np.ndarray | None,
+    hook_window: float = 2.0,
+    dead_air_thresh: float = 0.02,
+    visual_signal: np.ndarray | None = None,
+    visual_threshold: float = 0.70,
+) -> bool:
+    """Boolean compatibility wrapper for the opening-hook evidence check."""
+    return detect_hook_evidence(
+        clip_start, words, audio_rms, hook_window, dead_air_thresh,
+        visual_signal, visual_threshold,
+    ) is not None

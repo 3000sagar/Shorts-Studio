@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .config import load_env
+from .metadata_quality import title_from_transcript, title_is_generic
 
 FIELDS = ("title", "thumbnail_text", "caption", "description", "tags")
 _LIMITS = {"title": 100, "thumbnail_text": 60, "caption": 500, "description": 5000}
@@ -71,6 +72,32 @@ def _separate_thumbnail_phrase(title: str, phrase: str, transcript: str) -> str:
     return " ".join(distinct[:3]).upper() or "GAMEPLAY"
 
 
+def _request_metadata(client: Any, model: str, instructions: list[str], schema: dict) -> dict[str, Any]:
+    """Request structured copy, retaining the JSON-mode compatibility fallback."""
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "\n\n".join(instructions)}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "short_upload_metadata", "strict": True, "schema": schema,
+            }},
+            temperature=0.8,
+            max_tokens=1200,
+        )
+    except Exception:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "\n\n".join(instructions)}],
+            response_format={"type": "json_object"},
+            temperature=0.8,
+            max_tokens=1200,
+        )
+    parsed = json.loads(response.choices[0].message.content or "{}")
+    if not isinstance(parsed, dict):
+        raise ValueError("The AI returned invalid metadata.")
+    return parsed
+
+
 def generate_metadata(candidate: dict[str, Any], field: str = "all",
                       previous: Any = None) -> dict[str, Any]:
     """Generate all upload fields or one field using only this clip's transcript."""
@@ -79,6 +106,7 @@ def generate_metadata(candidate: dict[str, Any], field: str = "all",
     transcript = _transcript(candidate)
     if not transcript:
         raise ValueError("This clip has no usable transcript to generate copy from.")
+    category = str(candidate.get("content_category", "gaming"))
 
     env = load_env()
     api_key = env.get("GROQ_API_KEY")
@@ -102,12 +130,13 @@ def generate_metadata(candidate: dict[str, Any], field: str = "all",
         "additionalProperties": False,
     }
     instructions = [
-        "You write high-retention YouTube Shorts metadata for gaming clips.",
+        f"You write high-retention YouTube Shorts metadata for {category} clips.",
         "Use only facts and events present in the transcript. Never invent a game, action, result, quote, or reaction.",
         "Make it compelling and curiosity-driven without misleading clickbait or guaranteed-viral claims.",
         "Write every output field in natural, conversational English, even when the transcript is Hindi or another language.",
         "Translate the meaning into idiomatic English; do not transliterate. Preserve proper names and game terms accurately.",
         "Avoid generic filler, keyword stuffing, and repeated hashtags.",
+        "Never use a generic placeholder title. Name a concrete action, joke, reaction, reveal, or result stated in this clip's transcript.",
         "title: a clear, specific hook; keep it under 60 characters when possible and put the subject in the first 40; no hashtags.",
         "thumbnail_text: a separate visual curiosity phrase of at most THREE words; do not repeat any meaningful title words.",
         "caption: a distinct punchy social caption, at most 180 characters, with at most two relevant hashtags.",
@@ -129,30 +158,22 @@ def generate_metadata(candidate: dict[str, Any], field: str = "all",
 
     from groq import Groq
 
-    try:
-        response = Groq(api_key=api_key).chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "\n\n".join(instructions)}],
-            response_format={"type": "json_schema", "json_schema": {
-                "name": "short_upload_metadata", "strict": True, "schema": schema,
-            }},
-            temperature=0.8,
-            max_tokens=1200,
-        )
-        parsed = json.loads(response.choices[0].message.content or "{}")
-    except Exception:
-        # Some compatible models may not support strict schemas; retry JSON mode.
-        response = Groq(api_key=api_key).chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "\n\n".join(instructions)}],
-            response_format={"type": "json_object"},
-            temperature=0.8,
-            max_tokens=1200,
-        )
-        parsed = json.loads(response.choices[0].message.content or "{}")
-    if not isinstance(parsed, dict):
-        raise ValueError("The AI returned invalid metadata.")
+    client = Groq(api_key=api_key)
+    parsed = _request_metadata(client, model, instructions, schema)
     cleaned = {key: _clean_field(key, parsed.get(key)) for key in requested}
+    if "title" in cleaned and title_is_generic(cleaned["title"]):
+        retry_instructions = instructions + [
+            "The previous title was too generic. Generate a different title naming a concrete action or outcome directly supported by the transcript."
+        ]
+        parsed = _request_metadata(client, model, retry_instructions, schema)
+        cleaned = {key: _clean_field(key, parsed.get(key)) for key in requested}
+        if title_is_generic(cleaned.get("title", "")):
+            fallback_title = title_from_transcript(transcript)
+            if not fallback_title:
+                raise ValueError(
+                    "The transcript did not support a specific title. Enter the actual moment before uploading."
+                )
+            cleaned["title"] = fallback_title
     if "title" in cleaned and "thumbnail_text" in cleaned:
         cleaned["thumbnail_text"] = _separate_thumbnail_phrase(
             cleaned["title"], cleaned["thumbnail_text"], transcript

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import logging
 import mimetypes
 import os
@@ -18,7 +19,12 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from .control import wait_if_paused
-from .render import auto_cam_rect, render_clip
+from .render import RENDER_LAYOUT_VERSION, auto_cam_rect, render_clip
+from .config import load_config
+from .hooks import HOOK_VERSION, select_hook_from_cached_signals
+from .planning import prepare_edit_plan, validate_rendered_clip
+from .content_profile import CATEGORIES, LAYOUTS, DEFAULT_LAYOUT, classify_content, resolve_layout
+from .utils import cache_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "out"
@@ -28,6 +34,7 @@ LOG = logging.getLogger("shorts.ui")
 PHASES = [
     ("source", "Check source"),
     ("download", "Download video"),
+    ("category", "Confirm content format"),
     ("heatmap", "Read replay heatmap"),
     ("chat", "Read live chat"),
     ("audio", "Analyze audio"),
@@ -37,6 +44,7 @@ PHASES = [
     ("rerank", "Re-rank candidates"),
     ("previews", "Build previews"),
     ("selection", "Choose shorts"),
+    ("planning", "Plan hook, ending and copy"),
     ("render", "Render selected shorts"),
     ("upload", "Ready to upload"),
 ]
@@ -121,7 +129,7 @@ class JobManager:
                             changed = True
                     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                         LOG.warning("Could not recover saved candidates for %s: %s", job.get("id"), exc)
-                elif job.get("status") in ("queued", "processing", "rendering"):
+                elif job.get("status") in ("preflighting", "queued", "processing", "rendering", "planning"):
                     # A render can finish its MP4 just before the dashboard is
                     # stopped, leaving the JSON status stale. Recover valid
                     # files before exposing the interrupted job so they appear
@@ -145,9 +153,14 @@ class JobManager:
                                 candidate["render_status"] = "ready"
                                 candidate["render_message"] = "Recovered rendered video from disk"
                                 candidate["clip_url"] = f"/files/{job['id']}/clips/{output.name}"
+                    interrupted_status = job.get("status")
                     job["status"] = "interrupted"
-                    job["failure_stage"] = "render" if job.get("phase") == "render" else "analysis"
-                    job["message"] = "The dashboard restarted during this video. Retry the interrupted stage when ready."
+                    job["failure_stage"] = (
+                        "preflight" if interrupted_status == "preflighting" else
+                        "render" if job.get("phase") == "render" else
+                        "planning" if job.get("phase") == "planning" else "analysis"
+                    )
+                    job["message"] = "The dashboard restarted during this video. Resume planning or rendering when ready."
                     job["updated_at"] = _now()
                     changed = True
             if changed:
@@ -235,8 +248,72 @@ class JobManager:
         with self.lock:
             self.jobs[job_id] = job
             self._save()
-        self.futures[job_id] = self.pool.submit(self._analyze, job_id)
+        self.futures[job_id] = self.pool.submit(self._preflight, job_id)
         return self.public(job)
+
+    def _preflight(self, job_id: str) -> None:
+        """Download/cache the source, classify sampled frames, then wait for user confirmation."""
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                return
+            source = job["source"]
+        self.update(job_id, status="preflighting", phase="download",
+                    message="Preparing the source and sampling frames for content recognition…")
+        self.step(job_id, "source", "active", "Checking source video")
+        self.step(job_id, "download", "active", "Downloading or reusing cached source")
+        try:
+            from .download import download_video
+            video_path, info = download_video(source, cache_dir(ROOT))
+            title = (info or {}).get("title") or Path(video_path).stem
+            self.step(job_id, "source", "complete", "Source is readable")
+            self.step(job_id, "download", "complete", "Source is ready")
+            self.step(job_id, "category", "active", "Classifying sampled source frames")
+            content_dir = JOB_ROOT / job_id / "content"
+            profile, sheet = classify_content(Path(video_path), title, content_dir)
+            if sheet:
+                profile["contact_sheet_url"] = f"/files/{job_id}/content/{sheet}"
+            self.update(job_id, video_path=str(video_path), title=title,
+                        content_profile=profile, status="awaiting_category",
+                        phase="category", message="Confirm the suggested content category and layout before analysis.")
+            self.step(job_id, "category", "active", "Waiting for your confirmation")
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            if isinstance(exc, RuntimeError):
+                LOG.error("Source preflight failed for %s: %s", job_id, exc)
+            else:
+                LOG.exception("Source preflight failed for %s", job_id)
+            self.update(job_id, status="failed", phase="failed", failure_stage="preflight",
+                        message=str(exc) or "Source preflight failed.")
+            self.step(job_id, "category", "failed", str(exc)[:180])
+
+    def confirm_category(self, job_id: str, category: str, layout: str) -> dict | None:
+        """Persist the user's category/layout choice, then queue full analysis."""
+        if category not in CATEGORIES:
+            raise ValueError("Choose a supported content category.")
+        if layout not in LAYOUTS:
+            raise ValueError("Choose a supported render layout.")
+        if category != "gaming" and layout == "gameplay_split":
+            raise ValueError("The gameplay split is only available for gaming videos.")
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                return None
+            if job.get("status") != "awaiting_category":
+                raise ValueError("This video is not waiting for category confirmation.")
+            profile = dict(job.get("content_profile") or {})
+            profile.update({"category": category, "layout": layout,
+                            "confirmed": True, "needs_manual_choice": False})
+            job["content_profile"] = profile
+            job["status"] = "queued"
+            job["phase"] = "source"
+            job["message"] = "Category confirmed. Full moment analysis queued."
+            job["updated_at"] = _now()
+            self._save()
+            self.step(job_id, "category", "complete", f"Confirmed as {category} · {layout}")
+            self.futures[job_id] = self.pool.submit(self._analyze, job_id)
+            return self.public(job)
 
     def retry_analysis(self, job_id: str) -> dict | None:
         """Restart failed analysis while reusing the downloaded source and caches."""
@@ -248,6 +325,7 @@ class JobManager:
                 raise ValueError("Only failed or interrupted analysis can be retried.")
             if job.get("failure_stage") == "render":
                 raise ValueError("This job failed while rendering. Use Retry rendering to continue it.")
+            retry_preflight = job.get("failure_stage") == "preflight"
             (JOB_ROOT / job_id / "pause.request").unlink(missing_ok=True)
             # Do not mistake a previous attempt's saved candidates for the
             # output of a retry that fails before reaching candidate scoring.
@@ -262,7 +340,8 @@ class JobManager:
             job["failure_stage"] = "analysis"
             job["updated_at"] = _now()
             self._save()
-            self.futures[job_id] = self.pool.submit(self._analyze, job_id)
+            target = self._preflight if retry_preflight else self._analyze
+            self.futures[job_id] = self.pool.submit(target, job_id)
             return self.public(job)
 
     def retry_render(self, job_id: str) -> dict | None:
@@ -494,10 +573,13 @@ class JobManager:
         self.step(job_id, "source", "active")
         job_dir = JOB_ROOT / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
+        profile = job.get("content_profile") or {}
         command = [
             sys.executable, "-u", "-m", "shorts", "pick", source,
             "--top", str(top), "--output-dir", str(job_dir),
             "--control-file", str(job_dir / "pause.request"),
+            "--category", str(profile.get("category", "gaming")),
+            "--layout", str(profile.get("layout", "gameplay_split")),
         ]
         child_env = os.environ.copy()
         child_env["PYTHONIOENCODING"] = "utf-8:replace"
@@ -571,6 +653,134 @@ class JobManager:
     def render(self, job_id: str, ranks: list[int], cam_rect: str, game_rect: str | None) -> None:
         self.futures[job_id] = self.pool.submit(self._render, job_id, ranks, cam_rect, game_rect)
 
+    def plan(self, job_id: str, ranks: list[int], cam_rect: str, game_rect: str | None) -> None:
+        self.futures[job_id] = self.pool.submit(self._plan, job_id, ranks, cam_rect, game_rect)
+
+    def _plan(self, job_id: str, ranks: list[int], cam_rect: str, game_rect: str | None) -> None:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job or not job.get("video_path"):
+                return
+            video_path = Path(job["video_path"])
+            candidates = job["candidates"]
+        try:
+            if not video_path.exists():
+                raise FileNotFoundError(f"Source video not found: {video_path}")
+            self._video_dimensions(video_path)
+            clip_dir = JOB_ROOT / job_id / "clips"
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            cfg = load_config()
+            profile = job.get("content_profile") or {}
+            category = profile.get("category", "gaming")
+            source_layout = profile.get("layout", DEFAULT_LAYOUT.get(category, "full_frame"))
+            self.update(job_id, status="planning", phase="planning",
+                        message=f"Planning {len(ranks)} selected Short(s) before rendering…")
+            self.step(job_id, "selection", "complete", f"{len(ranks)} clips selected")
+            self.step(job_id, "planning", "active", "Reviewing hooks, payoff, captions and upload copy")
+            for rank in ranks:
+                candidate = next((c for c in candidates if int(c.get("rank", 0)) == rank), None)
+                if candidate is None:
+                    continue
+                if not isinstance(candidate.get("hook_segment"), dict):
+                    candidate["hook_segment"] = select_hook_from_cached_signals(
+                        video_path, ROOT, float(candidate["start"]), float(candidate["end"]),
+                        candidate.get("words", []), cfg,
+                        duration=float(cfg.get("cutting", {}).get("hook_teaser_duration", 2.5)),
+                    )
+                candidate["render_status"] = "planning"
+                candidate["render_message"] = "Transcribing and reviewing this Short…"
+                candidate.pop("edit_plan", None)
+                self.update(job_id, candidates=candidates)
+                planned_cam = None
+                facecam_note = None
+                focus_x = 0.5
+                has_facecam = None
+                requested_layout = source_layout
+                if category == "gaming" and requested_layout == "gameplay_split":
+                    if cam_rect.strip().lower() == "auto":
+                        try:
+                            planned_cam = auto_cam_rect(video_path, float(candidate["start"]), float(candidate["end"]))
+                            has_facecam = True
+                        except (RuntimeError, ValueError) as exc:
+                            has_facecam = False
+                            facecam_note = "No facecam was detected in this selected moment; showing the full gameplay frame. " + str(exc)
+                    else:
+                        planned_cam = cam_rect
+                        has_facecam = True
+                elif requested_layout == "portrait_focus":
+                    try:
+                        face = auto_cam_rect(video_path, float(candidate["start"]), float(candidate["end"]))
+                        x, y, w, h = (int(part) for part in face.split(":"))
+                        source_width, _ = self._video_dimensions(video_path)
+                        focus_x = max(0.0, min(1.0, (x + w / 2) / source_width))
+                    except (RuntimeError, ValueError) as exc:
+                        requested_layout = "full_frame"
+                        facecam_note = "No stable subject position was detected; preserving the full source frame. " + str(exc)
+                selected_layout = resolve_layout(category, requested_layout, has_facecam)
+                if selected_layout == "gameplay_split" and planned_cam is None:
+                    selected_layout = "full_frame"
+                    facecam_note = facecam_note or "No webcam crop is available; preserving the full source frame."
+                plan, words = prepare_edit_plan(video_path, candidate, clip_dir, cfg, category=category)
+                if facecam_note:
+                    plan["layout_note"] = facecam_note
+                plan["content_category"] = category
+                plan["render_layout"] = selected_layout
+                plan["focus_x"] = focus_x
+                candidate["content_category"] = category
+                candidate["planned_cam_rect"] = planned_cam
+                candidate["planned_game_rect"] = game_rect
+                candidate["planned_layout"] = selected_layout
+                candidate["planned_focus_x"] = focus_x
+                candidate.update({
+                    "edit_plan": plan,
+                    "start": plan["start"], "end": plan["end"],
+                    "length": plan["duration"],
+                    "timestamp": f"{plan['start']:.2f}s – {plan['end']:.2f}s",
+                    "transcript_snippet": plan["transcript"], "words": words,
+                    "selected": True,
+                })
+                package = candidate.get("packaging") or {}
+                if not package.get("manual_fields"):
+                    try:
+                        from .packaging import build_packaging
+                        package = build_packaging(candidate, job.get("title", ""), category)
+                        from .metadata import generate_metadata
+                        package.update(generate_metadata(candidate))
+                        package["ai_generated"] = True
+                        package.pop("generation_note", None)
+                    except Exception as exc:
+                        LOG.warning("Planned AI package unavailable for %s rank %s: %s", job_id, rank, exc)
+                        from .packaging import build_packaging
+                        package = build_packaging(candidate, job.get("title", ""), category)
+                        package["generation_note"] = "AI copy unavailable during planning; review or refresh before upload."
+                    candidate["packaging"] = package
+                candidate["render_status"] = "planned"
+                candidate["render_message"] = "Plan ready. Review the hook, ending and upload copy before rendering."
+                self.update(job_id, candidates=candidates,
+                            message=f"Planned Short #{rank}; review it before rendering.")
+            planned = all(
+                c.get("edit_plan", {}).get("status") == "ready"
+                for c in candidates if int(c.get("rank", 0)) in ranks
+            )
+            self.step(job_id, "planning", "complete" if planned else "failed",
+                      "Review each plan, then render once" if planned else "One or more plans failed")
+            self.update(job_id, status="complete" if planned else "failed",
+                        phase="planning" if planned else "failed",
+                        failure_stage=None if planned else "planning",
+                        message="Review the planned hooks, endings and upload copy. Render when ready."
+                        if planned else "Short planning failed; inspect the candidate error and retry.")
+        except Exception as exc:
+            LOG.exception("Short planning failed for %s", job_id)
+            for candidate in candidates:
+                if int(candidate.get("rank", 0)) in ranks and candidate.get("render_status") == "planning":
+                    candidate["render_status"] = "failed"
+                    candidate["render_message"] = str(exc)
+                    if isinstance(candidate.get("edit_plan"), dict):
+                        candidate["edit_plan"]["status"] = "failed"
+            self.update(job_id, candidates=candidates, status="failed", phase="failed",
+                        failure_stage="planning", message=str(exc))
+            self.step(job_id, "planning", "failed", str(exc)[:180])
+
     def _render(self, job_id: str, ranks: list[int], cam_rect: str, game_rect: str | None) -> None:
         with self.lock:
             job = self.jobs.get(job_id)
@@ -582,8 +792,6 @@ class JobManager:
             if not video_path.exists():
                 raise FileNotFoundError(f"Source video not found: {video_path}")
             self._video_dimensions(video_path)
-            if cam_rect.strip().lower() == "auto":
-                cam_rect = self._auto_cam_rect(video_path)
             clip_dir = JOB_ROOT / job_id / "clips"
             clip_dir.mkdir(parents=True, exist_ok=True)
             pause_file = JOB_ROOT / job_id / "pause.request"
@@ -600,15 +808,44 @@ class JobManager:
                     self.step(job_id, "render", "active", "Resumed by you")
 
             rendered_count = 0
+            cfg = load_config()
+            source_has_audio = self._video_has_audio(video_path)
             for rank in ranks:
                 wait_if_paused(pause_file, f"before rendering short #{rank}", pause_state)
                 candidate = next((c for c in candidates if int(c.get("rank", 0)) == rank), None)
                 if candidate is None:
                     continue
+                if not isinstance(candidate.get("hook_segment"), dict):
+                    candidate["hook_segment"] = select_hook_from_cached_signals(
+                        video_path, ROOT, float(candidate["start"]), float(candidate["end"]),
+                        candidate.get("words", []), cfg,
+                        duration=float(cfg.get("cutting", {}).get("hook_teaser_duration", 2.5)),
+                    )
+                plan = candidate.get("edit_plan") or {}
+                if plan.get("status") != "ready" or not plan.get("words_file"):
+                    candidate["render_status"] = "failed"
+                    candidate["render_message"] = "Plan this Short and review its upload copy before rendering."
+                    self.update(job_id, candidates=candidates)
+                    continue
+                planned_cam = candidate.get("planned_cam_rect") if "planned_cam_rect" in candidate else cam_rect
+                game_rect = candidate.get("planned_game_rect") if candidate.get("planned_game_rect") is not None else game_rect
+                layout = candidate.get("planned_layout", "gameplay_split")
+                focus_x = float(candidate.get("planned_focus_x", 0.5))
                 output = clip_dir / f"clip_{rank:02d}.mp4"
-                if candidate.get("render_status") == "ready" and output.exists():
+                was_ready = candidate.get("render_status") == "ready" and output.exists()
+                if (
+                    was_ready
+                    and candidate.get("render_cam_rect") == planned_cam
+                    and candidate.get("render_game_rect") == (game_rect or None)
+                    and candidate.get("render_hook_version") == HOOK_VERSION
+                    and candidate.get("render_layout_version") == RENDER_LAYOUT_VERSION
+                    and candidate.get("render_layout") == layout
+                ):
                     rendered_count += 1
                     continue
+                rerender_words = clip_dir / plan["words_file"]
+                if not rerender_words.is_file():
+                    raise FileNotFoundError(f"Planned transcript is missing for Short #{rank}.")
                 candidate["selected"] = True
                 candidate["render_status"] = "rendering"
                 candidate["render_message"] = "Preparing speech-matched captions"
@@ -621,34 +858,30 @@ class JobManager:
 
                 ok = render_clip(
                     gameclip_path=ROOT / "gameclip.py", video_path=video_path,
-                    candidate=candidate, output_path=output, cam_rect=cam_rect,
-                    game_rect=game_rect or None, python_exe=sys.executable,
-                    progress=render_progress,
+                    candidate=candidate, output_path=output, words_path=rerender_words,
+                    cam_rect=planned_cam, game_rect=game_rect or None,
+                    layout=layout, focus_x=focus_x,
+                    python_exe=sys.executable, progress=render_progress,
                 )
                 if ok and output.exists():
+                    qa = validate_rendered_clip(
+                        output, float(plan["duration"]), require_audio=source_has_audio,
+                    )
+                    candidate["render_qa"] = qa
+                    if not qa["passed"]:
+                        raise RuntimeError("Rendered Short failed technical QA: " + "; ".join(qa["issues"]))
                     candidate["render_status"] = "ready"
                     candidate["render_message"] = "Rendered and ready to upload"
+                    candidate["render_cam_rect"] = planned_cam
+                    candidate["render_game_rect"] = game_rect or None
+                    candidate["render_hook_version"] = HOOK_VERSION
+                    candidate["render_layout_version"] = RENDER_LAYOUT_VERSION
+                    candidate["render_layout"] = layout
+                    candidate["render_qa"]["layout"] = layout
                     candidate["clip_url"] = f"/files/{job_id}/clips/{output.name}"
                     try:
                         from .packaging import build_packaging, create_thumbnails
                         package = candidate.get("packaging") or build_packaging(candidate, job.get("title", ""))
-                        if not package.get("ai_generated") and not package.get("manual_fields"):
-                            try:
-                                from .metadata import generate_metadata
-                                candidate["render_message"] = "Writing transcript-grounded upload copy"
-                                self.update(job_id, candidates=candidates,
-                                            message=f"Generating upload copy for short #{rank}…")
-                                package.update(generate_metadata(candidate))
-                                package["ai_generated"] = True
-                                package.pop("generation_note", None)
-                            except Exception as exc:
-                                LOG.warning("AI metadata generation failed for %s rank %s: %s",
-                                            job_id, rank, exc)
-                                package["ai_generated"] = False
-                                package["generation_note"] = (
-                                    "AI copy was unavailable; this is a basic upload-copy draft. "
-                                    "Use the refresh buttons to try again."
-                                )
                         thumb_dir = JOB_ROOT / job_id / "thumbnails" / f"clip_{rank:02d}"
                         thumb_paths = create_thumbnails(
                             output, thumb_dir, package["title"], package.get("thumbnail_text")
@@ -708,9 +941,23 @@ class JobManager:
         return int(streams[0]["width"]), int(streams[0]["height"])
 
     @staticmethod
+    def _video_has_audio(path: Path) -> bool:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_type", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=20,
+        )
+        if probe.returncode != 0:
+            raise ValueError("FFprobe could not inspect the source audio stream.")
+        try:
+            return bool(json.loads(probe.stdout).get("streams", []))
+        except json.JSONDecodeError as exc:
+            raise ValueError("FFprobe returned invalid audio metadata.") from exc
+
+    @staticmethod
     def _auto_cam_rect(path: Path) -> str:
-        # Use the lower-left camera overlay preset; embedded facecam remains in
-        # the full-frame gameplay panel too.
+        # Find the recurring facecam anywhere in the source; it remains visible
+        # in the full-frame gameplay panel too.
         return auto_cam_rect(path)
 
 
@@ -744,6 +991,45 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
 
+    def end_headers(self) -> None:
+        # These headers apply to API responses and local media as well as the UI.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
+    def _local_host(self) -> bool:
+        """Reject DNS-rebinding and non-local Host headers, including on GETs."""
+        raw_host = self.headers.get("Host", "")
+        try:
+            parsed = urlparse("//" + raw_host)
+            hostname = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            return False
+        allowed_name = hostname == "localhost"
+        if not allowed_name:
+            try:
+                allowed_name = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                return False
+        expected_port = getattr(self.server, "server_port", None)
+        return allowed_name and port in (None, expected_port)
+
+    def _origin_allowed(self) -> bool:
+        """Allow same-origin browser requests; absent Origin supports local CLI clients."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            parsed = urlparse(origin)
+            origin_host = parsed.netloc
+        except ValueError:
+            return False
+        return parsed.scheme == "http" and bool(origin_host) and origin_host.lower() == self.headers.get("Host", "").lower()
+
     def _json(self, data: object, code: int = 200) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -754,13 +1040,24 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _body(self) -> dict:
-        length = min(int(self.headers.get("Content-Length", "0")), 2_000_000)
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Send this request as application/json.")
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not raw_length.isdecimal():
+            raise ValueError("A valid Content-Length header is required.")
+        length = int(raw_length)
+        if length > 2_000_000:
+            raise RequestTooLarge
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("The JSON request body must be an object.")
+        return payload
 
     def do_GET(self) -> None:
+        if not self._local_host():
+            self.send_error(403)
+            return
         path = urlparse(self.path).path
-        if path.startswith("/api/youtube"):
-            LOG.warning("YouTube GET route diagnostic: raw=%r parsed=%r", self.path, path)
         if path == "/" or path == "/index.html":
             page = Path(__file__).with_name("ui.html").read_bytes()
             self.send_response(200)
@@ -779,7 +1076,8 @@ class Handler(BaseHTTPRequestHandler):
                 from .youtube import status
                 self._json(status())
             except Exception as exc:
-                self._json({"connected": False, "error": f"YouTube support is not ready: {exc}"}, 503)
+                LOG.exception("Could not read YouTube connection status")
+                self._json({"connected": False, "error": "YouTube connection status is unavailable."}, 503)
             return
         if path.startswith("/files/"):
             parts = [unquote(x) for x in path.split("/")[2:]]
@@ -828,21 +1126,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
             return
-        if path.startswith("/api/youtube"):
-            self._json({
-                "error": "No YouTube GET route matched this request.",
-                "raw_path": self.path,
-                "parsed_path": path,
-                "handler_file": str(Path(__file__).resolve()),
-                "known_route": "/api/youtube/status",
-            }, 404)
-            return
         self.send_error(404)
 
     def do_POST(self) -> None:
+        if not self._local_host() or not self._origin_allowed():
+            self.send_error(403)
+            return
         path = urlparse(self.path).path
-        if path.startswith("/api/youtube"):
-            LOG.warning("YouTube POST route diagnostic: raw=%r parsed=%r", self.path, path)
         try:
             body = self._body()
             if path == "/api/youtube/connect":
@@ -851,12 +1141,27 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(connect(), 200)
                 except Exception as exc:
                     LOG.exception("YouTube connection failed")
-                    self._json({"error": f"YouTube connection failed: {exc}"}, 503)
+                    self._json({"error": "YouTube connection failed. Check the dashboard log for details."}, 503)
                 return
             if path == "/api/youtube/disconnect":
                 from .youtube import disconnect
                 disconnect()
                 self._json({"connected": False})
+                return
+            category_match = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/category", path)
+            if category_match:
+                try:
+                    job = MANAGER.confirm_category(
+                        category_match.group(1), str(body.get("category", "")),
+                        str(body.get("layout", "")),
+                    )
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 409)
+                    return
+                if not job:
+                    self._json({"error": "Video job not found."}, 404)
+                    return
+                self._json(job, 202)
                 return
             upload_match = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/clips/(\d+)/upload", path)
             if upload_match:
@@ -871,7 +1176,14 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     if candidate.get("youtube_video_id"):
                         self._json({"error": "This short has already been uploaded."}, 409)
+                        return
                     package = dict(candidate.get("packaging", {}))
+                    from .metadata_quality import title_is_generic
+                    if title_is_generic(package.get("title", "")):
+                        self._json({
+                            "error": "Add a specific title for the actual gameplay moment before uploading."
+                        }, 400)
+                        return
                     clip_path = JOB_ROOT / job_id / "clips" / f"clip_{rank:02d}.mp4"
                     thumbnail_index = int(package.get("thumbnail_index", 0))
                     thumbnail_path = JOB_ROOT / job_id / "thumbnails" / f"clip_{rank:02d}" / f"thumbnail_{thumbnail_index + 1}.jpg"
@@ -880,7 +1192,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = upload(clip_path, package)
                 except Exception as exc:
                     LOG.exception("YouTube upload failed for %s rank %s", job_id, rank)
-                    self._json({"error": str(exc)}, 502)
+                    self._json({"error": "YouTube upload failed. Check the dashboard log for details."}, 502)
                     return
                 with MANAGER.lock:
                     candidate["youtube_video_id"] = result["video_id"]
@@ -944,8 +1256,8 @@ class Handler(BaseHTTPRequestHandler):
                     job = MANAGER.jobs.get(job_id)
                     candidate = next((c for c in job.get("candidates", [])
                                       if int(c.get("rank", 0)) == rank), None) if job else None
-                    if not candidate or candidate.get("render_status") != "ready":
-                        self._json({"error": "Rendered clip not found."}, 404)
+                    if not candidate or candidate.get("render_status") not in {"ready", "planned"}:
+                        self._json({"error": "Planned or rendered Short not found."}, 404)
                         return
                     candidate_snapshot = json.loads(json.dumps(candidate))
                     package = candidate.get("packaging", {})
@@ -970,8 +1282,8 @@ class Handler(BaseHTTPRequestHandler):
                     job = MANAGER.jobs.get(job_id)
                     candidate = next((c for c in job.get("candidates", [])
                                       if int(c.get("rank", 0)) == rank), None) if job else None
-                    if not candidate or candidate.get("render_status") != "ready":
-                        self._json({"error": "Rendered clip is no longer available."}, 404)
+                    if not candidate or candidate.get("render_status") not in {"ready", "planned"}:
+                        self._json({"error": "Planned or rendered Short is no longer available."}, 404)
                         return
                     package = candidate.setdefault("packaging", {})
                     package.update(generated)
@@ -982,7 +1294,7 @@ class Handler(BaseHTTPRequestHandler):
                         package.pop("manual_fields", None)
                     package["ai_generated"] = True
                     package.pop("generation_note", None)
-                    if "title" in generated or "thumbnail_text" in generated:
+                    if candidate.get("render_status") == "ready" and ("title" in generated or "thumbnail_text" in generated):
                         try:
                             from .packaging import create_thumbnails
                             clip_path = JOB_ROOT / job_id / "clips" / f"clip_{rank:02d}.mp4"
@@ -1005,6 +1317,37 @@ class Handler(BaseHTTPRequestHandler):
                     MANAGER.update(job_id, candidates=job["candidates"])
                     self._json(package)
                 return
+            plan_match = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/plan", path)
+            if plan_match:
+                job_id = plan_match.group(1)
+                ranks = sorted({int(x) for x in body.get("ranks", [])})
+                with MANAGER.lock:
+                    job = MANAGER.jobs.get(job_id)
+                    allowed = {int(c["rank"]) for c in job["candidates"]} if job else set()
+                if not job:
+                    self._json({"error": "Video job not found."}, 404)
+                    return
+                ranks = [rank for rank in ranks if rank in allowed]
+                if not ranks:
+                    self._json({"error": "Select at least one candidate to plan."}, 400)
+                    return
+                requested_layout = str(body.get("layout") or (job.get("content_profile") or {}).get("layout", "full_frame"))
+                category = (job.get("content_profile") or {}).get("category", "unknown")
+                if requested_layout not in LAYOUTS or (category != "gaming" and requested_layout == "gameplay_split"):
+                    self._json({"error": "That layout is not available for the confirmed content category."}, 400)
+                    return
+                job.setdefault("content_profile", {})["layout"] = requested_layout
+                cam_rect = str(body.get("cam_rect", "auto"))
+                game_rect = str(body.get("game_rect", "")).strip() or None
+                for candidate in job["candidates"]:
+                    if int(candidate["rank"]) in ranks:
+                        candidate["render_status"] = "planning"
+                        candidate["selected"] = True
+                MANAGER.update(job_id, candidates=job["candidates"], status="planning", phase="planning",
+                               message=f"Planning {len(ranks)} selected Short(s) before rendering.")
+                MANAGER.plan(job_id, ranks, cam_rect, game_rect)
+                self._json({"ok": True, "message": "Pre-render plan queued."}, 202)
+                return
             package_match = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/clips/(\d+)/packaging", path)
             if package_match:
                 job_id, rank_text = package_match.groups()
@@ -1013,8 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
                     job = MANAGER.jobs.get(job_id)
                     candidate = next((c for c in job.get("candidates", [])
                                       if int(c.get("rank", 0)) == rank), None) if job else None
-                    if not candidate or candidate.get("render_status") != "ready":
-                        self._json({"error": "Rendered clip not found."}, 404)
+                    if not candidate or candidate.get("render_status") not in {"ready", "planned"}:
+                        self._json({"error": "Planned or rendered Short not found."}, 404)
                         return
                     package = candidate.setdefault("packaging", {})
                     manual_fields = set(package.get("manual_fields", []))
@@ -1036,7 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
                                 value = " ".join(value.split()[:3])
                             package[key] = value
                             manual_fields.add(key)
-                    if thumbnail_text_changed:
+                    if thumbnail_text_changed and candidate.get("render_status") == "ready":
                         try:
                             from .packaging import create_thumbnails
                             clip_path = JOB_ROOT / job_id / "clips" / f"clip_{rank:02d}.mp4"
@@ -1092,6 +1435,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not ranks:
                     self._json({"error": "Select at least one candidate to render."}, 400)
                     return
+                with MANAGER.lock:
+                    missing_plans = [rank for rank in ranks
+                                     if not next(c for c in job["candidates"]
+                                                 if int(c["rank"]) == rank).get("edit_plan", {}).get("status") == "ready"]
+                if missing_plans:
+                    self._json({"error": f"Plan and review Short(s) {', '.join(map(str, missing_plans))} before rendering."}, 409)
+                    return
                 cam_rect = str(body.get("cam_rect", "auto"))
                 game_rect = str(body.get("game_rect", "")).strip() or None
                 for candidate in job["candidates"]:
@@ -1105,11 +1455,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "message": "Render queued."}, 202)
                 return
             self.send_error(404)
+        except RequestTooLarge:
+            self._json({"error": "Request body exceeds the 2 MB limit."}, 413)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             self._json({"error": f"Invalid request: {exc}"}, 400)
 
 
+class RequestTooLarge(Exception):
+    """Raised before reading an oversized dashboard request body."""
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
+    try:
+        parsed_host = ipaddress.ip_address(host.strip("[]"))
+        loopback = parsed_host.is_loopback
+    except ValueError:
+        loopback = host.lower().rstrip(".") == "localhost"
+    if not loopback:
+        raise ValueError("The dashboard only accepts loopback hosts (127.0.0.1, ::1, or localhost).")
     server = ThreadingHTTPServer((host, port), Handler)
     MANAGER.recover_interrupted()
     LOG.info("Dashboard ready at http://%s:%d", host, port)

@@ -10,6 +10,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .cuda_runtime import configure_cuda_dll_path
+
 LOG = logging.getLogger("shorts")
 _MODEL_LOCK = threading.Lock()
 _MODELS: dict[tuple[str, str], Any] = {}
@@ -17,6 +19,9 @@ _MODELS: dict[tuple[str, str], Any] = {}
 
 def _device_order() -> list[str]:
     requested = os.environ.get("CAPTION_WHISPER_DEVICE", "auto").lower()
+    cuda_dll_dir = None if requested == "cpu" else configure_cuda_dll_path()
+    if cuda_dll_dir:
+        LOG.info("CUDA runtime DLLs are ready from %s", cuda_dll_dir)
     if requested in ("cpu", "cuda"):
         return [requested, "cpu"] if requested == "cuda" else ["cpu"]
     try:
@@ -32,8 +37,12 @@ def _model(model_name: str, device: str):
     key = (model_name, device)
     with _MODEL_LOCK:
         if key not in _MODELS:
+            if device == "cuda":
+                configure_cuda_dll_path()
             from faster_whisper import WhisperModel
-            compute_type = "float16" if device == "cuda" else "int8"
+            # Large caption models can nearly fill a 4 GB GPU in FP16. Mixed
+            # INT8/FP16 keeps inference on CUDA with substantially lower VRAM.
+            compute_type = "int8_float16" if device == "cuda" else "int8"
             LOG.info("Loading %s caption model on %s (%s)", model_name, device, compute_type)
             _MODELS[key] = WhisperModel(model_name, device=device, compute_type=compute_type)
         return _MODELS[key]

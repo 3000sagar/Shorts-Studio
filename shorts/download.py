@@ -4,7 +4,9 @@ Download videos via yt-dlp with caching, extract heatmap and live-chat data.
 from __future__ import annotations
 
 import json
+import importlib.util
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,53 @@ from typing import Callable
 from pathlib import Path
 
 logger = logging.getLogger("shorts")
+
+
+class DownloadError(RuntimeError):
+    """A source download or validation failed with a user-actionable message."""
+
+
+YOUTUBE_FORMAT = (
+    "bestvideo[protocol^=http][height<=1440]+bestaudio[protocol^=http]/"
+    "best[protocol^=http][height<=1440]/best[protocol^=http]"
+)
+
+
+def _ytdlp_command() -> list[str]:
+    """Prefer the yt-dlp package in this Python environment over a stale PATH exe."""
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    executable = shutil.which("yt-dlp") or shutil.which(
+        "yt-dlp", path=str(Path(sys.executable).parent),
+    )
+    if executable:
+        return [executable]
+    raise DownloadError(
+        "yt-dlp is not installed in this environment. Run "
+        r".\venv\Scripts\python.exe -m pip install -r requirements.txt"
+    )
+
+
+def _youtube_runtime_args() -> list[str]:
+    """Enable yt-dlp's YouTube challenge solver when a supported JS runtime exists."""
+    if shutil.which("deno"):
+        return []  # yt-dlp enables Deno automatically
+    node = shutil.which("node")
+    if not node:
+        logger.warning(
+            "No Deno or Node.js runtime found. YouTube may hide formats or return 403; "
+            "install Deno 2.3+ or Node.js 22+."
+        )
+        return []
+    try:
+        result = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=5)
+        match = re.search(r"v?(\d+)", result.stdout.strip())
+        if result.returncode == 0 and match and int(match.group(1)) >= 22:
+            return ["--js-runtimes", f"node:{node}"]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    logger.warning("Node.js 22+ is required for yt-dlp's YouTube challenge solver; install Deno 2.3+ or Node.js 22+.")
+    return []
 
 
 def _video_height(path: Path) -> int | None:
@@ -28,11 +77,7 @@ def _video_height(path: Path) -> int | None:
 
 
 def _check_ytdlp() -> None:
-    if shutil.which("yt-dlp") is None and shutil.which("yt-dlp", path=str(Path(sys.executable).parent)) is None:
-        sys.exit(
-            "ERROR: 'yt-dlp' not found on PATH.\n"
-            "  Install: pip install yt-dlp   or   winget install yt-dlp"
-        )
+    _ytdlp_command()
 
 
 def is_url(source: str) -> bool:
@@ -66,7 +111,8 @@ def download_video(
         on_stage("Checking the video source")
     logger.info("Fetching video info...")
     info_cmd = [
-        "yt-dlp",
+        *_ytdlp_command(),
+        *_youtube_runtime_args(),
         "--no-download",
         "--print-json",
         "--no-warnings",
@@ -74,9 +120,12 @@ def download_video(
     ]
     result = subprocess.run(info_cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        sys.exit(f"yt-dlp info failed: {result.stderr.strip()}")
+        raise DownloadError(f"yt-dlp could not read this source: {result.stderr.strip()}")
 
-    info = json.loads(result.stdout)
+    try:
+        info = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise DownloadError("yt-dlp returned invalid video information. Update yt-dlp and retry.") from exc
     video_id = info.get("id", "unknown")
 
     # Check if already downloaded
@@ -122,26 +171,35 @@ def download_video(
         on_stage("Downloading the best available source video")
     logger.info(f"Downloading video '{info.get('title', video_id)}'...")
     dl_cmd = [
-        "yt-dlp",
-        "-f", "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best",
+        *_ytdlp_command(),
+        *_youtube_runtime_args(),
+        "-f", YOUTUBE_FORMAT,
         "--merge-output-format", "mp4",
         "-o", str(video_dir / "video.%(ext)s"),
         "--no-warnings",
         source,
     ]
-    proc = subprocess.run(dl_cmd)
+    proc = subprocess.run(dl_cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        sys.exit("yt-dlp download failed. Try checking your internet connection or URL.")
+        details = (proc.stderr or proc.stdout or "").strip()
+        if "403" in details or "Forbidden" in details:
+            raise DownloadError(
+                "YouTube rejected the selected stream (HTTP 403). Updated yt-dlp and direct "
+                "HTTPS formats were tried. Update yt-dlp, ensure Deno 2.3+ or Node.js 22+ "
+                "is available, then retry; if it still fails, open the video in a browser "
+                "and confirm it plays in your region/account."
+            )
+        raise DownloadError(f"yt-dlp could not download this source: {details[-1200:]}")
 
     downloaded = [p for p in video_dir.glob("video.*") if not p.name.endswith((".part", ".ytdl", ".temp"))]
     if not downloaded:
-        sys.exit("yt-dlp produced no output file.")
+        raise DownloadError("yt-dlp finished without producing a video file.")
     valid_downloads = [(path, _video_height(path)) for path in downloaded]
     valid_downloads = [(path, height) for path, height in valid_downloads if height is not None]
     if not valid_downloads:
         for path in downloaded:
             path.unlink(missing_ok=True)
-        sys.exit("yt-dlp completed without a readable video stream. Try updating yt-dlp or check the source video.")
+        raise DownloadError("yt-dlp finished without a readable video stream. Update yt-dlp and retry.")
     downloaded_path, actual_height = max(valid_downloads, key=lambda item: item[1])
     logger.info(f"Downloaded: {downloaded_path} ({actual_height}p)")
     return downloaded_path, info
@@ -206,7 +264,8 @@ def extract_live_chat(info: dict | None, cache_root: Path, source: str) -> Path 
 
     logger.info("Downloading live chat replay...")
     chat_cmd = [
-        "yt-dlp",
+        *_ytdlp_command(),
+        *_youtube_runtime_args(),
         "--extractor-args", "youtube:player_client=android,web",
         "--skip-download",
         "--write-subs",
